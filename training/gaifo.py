@@ -8,6 +8,10 @@ import torch
 
 from replays.dataset import ExpertDataset
 from replays.layout import team_scene_size
+from training.disc_fast import (
+    FastDuelDiscriminatorEngine,
+    supports_fast_discriminator,
+)
 from training.discriminator import (
     Discriminator,
     adapt_window_state,
@@ -39,7 +43,12 @@ def expert_dataset(
         "frameskip":        args.frameskip * args.discriminator_decision_stride,
         "seed":             args.seed,
         "window_length":    args.discriminator_window_length,
-        "holdout_fraction": args.discriminator_holdout_fraction
+        "holdout_fraction": args.discriminator_holdout_fraction,
+        "storage_dtype":    (
+            torch.float16
+            if getattr(args, "bf16", False) and device.type == "cuda"
+            else torch.float32
+        )
     }
 
     return ExpertDataset(
@@ -137,7 +146,8 @@ class Imitation:
     def start(
         self,
         observation: torch.Tensor,
-        payload:     dict[str, Any] | None
+        payload:     dict[str, Any] | None,
+        rollout:     Rollout | None = None
     ) -> None:
         if payload is not None:
             self.restore(payload)
@@ -145,22 +155,45 @@ class Imitation:
         learning_rate = self.args.discriminator_learning_rate
         self.optimizer.param_groups[0]["lr"] = learning_rate
 
-        self.loss, self.reward_model = compile_discriminator_functions(
-            self.discriminator,
-            self.target,
-            self.args
-        )
+        self.fast_engine: FastDuelDiscriminatorEngine | None = None
+
+        if supports_fast_discriminator(self.discriminator, self.args):
+            self.fast_engine = FastDuelDiscriminatorEngine(
+                self.discriminator,
+                self.optimizer,
+                self.target,
+                self.args
+            )
+            self.loss = None
+            self.reward_model = None
+        else:
+            self.loss, self.reward_model = compile_discriminator_functions(
+                self.discriminator,
+                self.target,
+                self.args
+            )
 
         self.scenes = TransitionPairs(
             observation,
             self.args.rollout,
             team_scene_size(self.args.team_size),
             self.args.discriminator_decision_stride,
-            self.args.discriminator_window_length
+            self.args.discriminator_window_length,
+            rollout=rollout
         )
 
     def update(self, rollout: Rollout) -> dict[str, float]:
         indices = generated_training_indices(rollout, self.scenes)
+
+        if self.fast_engine is not None:
+            metrics = self.fast_engine.update(
+                self.experts, self.scenes, indices
+            )
+            metrics.update(
+                self.fast_engine.score_rewards(self.scenes, rollout)
+            )
+
+            return metrics
 
         metrics = update_discriminator(
             self.discriminator,

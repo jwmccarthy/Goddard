@@ -29,7 +29,7 @@ def train(run: TrainingRun) -> None:
     imitation = Imitation(args, run.env)
     observation = run.start()
 
-    imitation.start(observation, run.payload)
+    imitation.start(observation, run.payload, rollout=run.rollout)
 
     while run.step < args.timesteps:
         started = time.perf_counter()

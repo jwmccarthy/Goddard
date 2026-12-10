@@ -17,6 +17,7 @@ from training.discriminator import (
     mirror_scene_pairs,
     polyak_update,
 )
+from training.kernels import gather_rollout_windows
 from training.tensors import (
     autocast,
     compilation_mode,
@@ -37,30 +38,55 @@ class TransitionPairs:
         steps:         int,
         scene_size:    int,
         stride:        int,
-        window_length: int = 2
+        window_length: int = 2,
+        *,
+        rollout:       Rollout | None = None
     ) -> None:
         self.scene_size = scene_size
         self.stride = stride
+        self.window_length = window_length
         self.span = stride * (window_length - 1)
 
-        self.scenes = observation.new_empty(
-            (steps, len(observation), scene_size)
+        self.rollout_backed = (
+            rollout is not None
+            and observation.device.type == "cuda"
+            and rollout.done_obs is not None
         )
+        self._rollout = rollout if self.rollout_backed else None
 
-        self.successors = torch.empty_like(self.scenes)
-
-        self.dones = torch.zeros(
-            self.scenes.shape[:2],
-            dtype=torch.bool,
-            device=observation.device
-        )
+        if self.rollout_backed:
+            assert rollout is not None
+            obs_dtype = rollout.observations.dtype
+            self.scenes = rollout.observations[:, :, :scene_size]
+            self.successors = None
+            self.dones = rollout.dones
+            self.last_scene = torch.empty(
+                (len(observation), scene_size),
+                dtype=obs_dtype,
+                device=observation.device
+            )
+            prefix_dtype = obs_dtype
+        else:
+            self.scenes = observation.new_empty(
+                (steps, len(observation), scene_size)
+            )
+            self.successors = torch.empty_like(self.scenes)
+            self.dones = torch.zeros(
+                self.scenes.shape[:2],
+                dtype=torch.bool,
+                device=observation.device
+            )
+            self.last_scene = None
+            prefix_dtype = observation.dtype
 
         self.terminated = torch.zeros_like(self.dones)
         self.score_deltas = observation.new_zeros(self.dones.shape)
 
-        self.prefix = observation.new_full(
+        self.prefix = torch.full(
             (self.span - 1, len(observation), scene_size),
-            float("nan")
+            float("nan"),
+            dtype=prefix_dtype,
+            device=observation.device
         )
 
         self.prefix_dones = torch.zeros(
@@ -95,6 +121,19 @@ class TransitionPairs:
 
         self.started = True
 
+    def record_meta(
+        self,
+        step:        int,
+        terminated:  torch.Tensor,
+        score_delta: torch.Tensor
+    ) -> None:
+        self.terminated[step].copy_(terminated)
+        self.score_deltas[step].copy_(score_delta)
+
+    def finish_rollout(self, observation: torch.Tensor) -> None:
+        assert self.last_scene is not None
+        self.last_scene.copy_(observation[:, : self.scene_size])
+
     def record(
         self,
         step:              int,
@@ -122,7 +161,37 @@ class TransitionPairs:
         self.terminated[step].copy_(terminated)
         self.score_deltas[step].copy_(score_delta)
 
+    def ensure_reset_counts(self) -> torch.Tensor:
+        if self.reset_counts is None:
+            boundaries = torch.cat((self.prefix_dones, self.dones))
+            self.reset_counts = F.pad(
+                boundaries.to(torch.int32).cumsum(0, dtype=torch.int32),
+                (0, 0, 1, 0)
+            )
+
+        return self.reset_counts
+
     def pairs(self, indices: torch.Tensor) -> torch.Tensor:
+        if self.rollout_backed:
+            assert self._rollout is not None
+            assert self.last_scene is not None
+            assert self._rollout.done_obs is not None
+            assert self._rollout.done_slot is not None
+            reset_counts = self.ensure_reset_counts()
+
+            return gather_rollout_windows(
+                self.prefix,
+                self._rollout.observations,
+                self.last_scene,
+                self._rollout.done_obs,
+                self._rollout.done_slot,
+                reset_counts,
+                self.stride,
+                self.window_length,
+                indices,
+                self.scene_size
+            )
+
         actors = self.scenes.shape[1]
         step, actor = indices // actors, indices % actors
 

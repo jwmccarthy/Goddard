@@ -41,15 +41,24 @@ def replay_resets(
     if not args.replay_reset_fraction:
         return None
 
+    use_bank = env.device.type == "cuda"
+
     data = ReplayResetDataset(
         args.replay_dir,
         args.team_size,
         env.device,
         max_states=args.replay_reset_size,
-        seed=args.seed
+        seed=args.seed,
+        host_storage=use_bank
     )
 
-    provider = ReplayResetProvider(data, args.replay_reset_fraction, args.seed)
+    provider = ReplayResetProvider(
+        data,
+        args.replay_reset_fraction,
+        args.seed,
+        device=env.device,
+        bank_size=65_536 if use_bank else None
+    )
 
     env.reset_state_provider = provider
     logging.info("Replay resets: %s states.", f"{len(data.frames):,}")
@@ -83,9 +92,10 @@ class TrainingRun:
                 self.algorithm == "ppo"
                 or self.args.gameplay_reward_weight > 0
             )
+            fast_env = not shaping and self.algorithm != "residual"
 
             self.env, self.agent, self.optimizer, self.rollout = prepare(
-                self.args, shaping
+                self.args, shaping, fast_env=fast_env
             )
 
             self.resources.callback(self.env.close)
@@ -102,19 +112,26 @@ class TrainingRun:
                 shaping=shaping
             )
 
-            reward = self.gameplay
+            self.diagnostics: Callable[..., None] | None = None
 
-            if self.algorithm == "residual":
-                reward = ResidualReward(self.gameplay, self.args)
+            if fast_env:
+                self.diagnostics = self.gameplay.record_from_observations
+            else:
+                reward = self.gameplay
 
-            if self.args.compile and self.algorithm in ("gaifo", "residual"):
-                reward = torch.compile(
-                    reward,
-                    fullgraph=True,
-                    mode=compilation_mode(cuda_graphs=False)
-                )
+                if self.algorithm == "residual":
+                    reward = ResidualReward(self.gameplay, self.args)
 
-            self.env.register_reward(reward)
+                if self.args.compile and self.algorithm in (
+                    "gaifo", "residual"
+                ):
+                    reward = torch.compile(
+                        reward,
+                        fullgraph=True,
+                        mode=compilation_mode(cuda_graphs=False)
+                    )
+
+                self.env.register_reward(reward)
         except BaseException:
             self.resources.close()
 
@@ -233,6 +250,7 @@ class TrainingRun:
             observation,
             self.args,
             self.pool,
+            diagnostics=self.diagnostics,
             **kwargs
         )
 

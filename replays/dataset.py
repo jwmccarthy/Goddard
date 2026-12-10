@@ -188,7 +188,8 @@ class ExpertDataset:
         seed:             int = 0,
         window_length:    int = 2,
         holdout_fraction: float = 0.0,
-        holdout:          bool = False
+        holdout:          bool = False,
+        storage_dtype:    torch.dtype | None = None
     ) -> None:
         if frameskip < 1 or frameskip % layout.PARSED_FRAMESKIP:
             raise ValueError("discriminator spacing must match replay cadence")
@@ -197,7 +198,12 @@ class ExpertDataset:
         self.window_length = window_length
         self.span = self.stride * (window_length - 1)
 
-        self.offsets = torch.arange(-self.span, 1, self.stride, device=device)
+        target = torch.device(device)
+        frame_dtype = (
+            storage_dtype
+            if storage_dtype is not None
+            else torch.float32
+        )
 
         _, paths = replay_paths(directory, team_size)
         paths = winning_perspectives(paths, parsed_directory(directory))
@@ -220,9 +226,20 @@ class ExpertDataset:
         if not chunks:
             raise ValueError(f"no valid discriminator windows in {directory}")
 
-        self.frames = torch.from_numpy(np.concatenate(chunks)).to(device)
-        self.ends = torch.as_tensor(np.concatenate(ends), device=device)
-        self.generator = torch.Generator(device=device).manual_seed(seed)
+        frames_tensor = torch.from_numpy(np.concatenate(chunks))
+        ends_tensor = torch.from_numpy(np.concatenate(ends))
+
+        end_dtype = (
+            torch.int32
+            if target.type == "cuda" and len(frames_tensor) < 2**31
+            else torch.int64
+        )
+        self.frames = frames_tensor.to(device=target, dtype=frame_dtype)
+        self.ends = ends_tensor.to(device=target, dtype=end_dtype)
+        self.offsets = torch.arange(
+            -self.span, 1, self.stride, dtype=end_dtype, device=target
+        )
+        self.generator = torch.Generator(device=target).manual_seed(seed)
 
     def load_pairs(
         self,
@@ -258,7 +275,7 @@ class ExpertDataset:
 
         return chunks, ends
 
-    def sample(self, count: int) -> torch.Tensor:
+    def sample_raw(self, count: int) -> torch.Tensor:
         choices = torch.randint(
             len(self.ends),
             (count,),
@@ -270,6 +287,11 @@ class ExpertDataset:
         indices = ends[:, None] + self.offsets
 
         return self.frames[indices]
+
+    def sample(self, count: int) -> torch.Tensor:
+        batch = self.sample_raw(count)
+
+        return batch.float() if batch.dtype != torch.float32 else batch
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         return {

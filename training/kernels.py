@@ -1,0 +1,409 @@
+from __future__ import annotations
+
+import torch
+import triton
+from triton import language as tl
+
+
+@triton.jit(do_not_specialize=("step",))
+def _capture_done_obs_kernel(
+    final_obs_ptr,
+    done_ptr,
+    trunc_ptr,
+    done_obs_ptr,
+    done_flat_idx_ptr,
+    done_is_trunc_ptr,
+    done_slot_ptr,
+    done_count_ptr,
+    step,
+    agents,
+    obs_dim,
+    max_cap,
+    final_stride,
+    BLOCK_D: tl.constexpr
+):
+    actor = tl.program_id(0)
+    is_done = tl.load(done_ptr + actor)
+
+    if is_done == 0:
+        return
+
+    slot = tl.atomic_add(done_count_ptr, 1)
+
+    if slot < max_cap:
+        flat = step * agents + actor
+        is_trunc = tl.load(trunc_ptr + actor)
+
+        tl.store(done_flat_idx_ptr + slot, flat)
+        tl.store(done_is_trunc_ptr + slot, is_trunc)
+        tl.store(done_slot_ptr + flat, slot)
+
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < obs_dim
+        vals = tl.load(
+            final_obs_ptr + actor * final_stride + offs,
+            mask=mask
+        )
+        tl.store(
+            done_obs_ptr + slot * obs_dim + offs,
+            vals.to(done_obs_ptr.dtype.element_ty),
+            mask=mask
+        )
+
+
+def capture_done_obs(
+    final_obs:     torch.Tensor,
+    done:          torch.Tensor,
+    truncated:     torch.Tensor,
+    step:          int,
+    done_obs:      torch.Tensor,
+    done_flat_idx: torch.Tensor,
+    done_is_trunc: torch.Tensor,
+    done_slot:     torch.Tensor,
+    done_count:    torch.Tensor
+) -> None:
+    """Append terminal/truncated observations without host-device sync."""
+    agents, obs_dim = final_obs.shape
+    block_d = triton.next_power_of_2(obs_dim)
+
+    _capture_done_obs_kernel[(agents,)](
+        final_obs,
+        done,
+        truncated,
+        done_obs,
+        done_flat_idx,
+        done_is_trunc,
+        done_slot,
+        done_count,
+        step,
+        agents,
+        obs_dim,
+        done_obs.shape[0],
+        final_obs.stride(0),
+        BLOCK_D=block_d,
+        num_warps=4
+    )
+
+
+@triton.jit(do_not_specialize=("n_items",))
+def _gather_rollout_windows_kernel(
+    prefix_ptr,
+    obs_ptr,
+    last_scene_ptr,
+    done_obs_ptr,
+    done_slot_ptr,
+    reset_counts_ptr,
+    indices_ptr,
+    out_ptr,
+    n_items,
+    steps,
+    agents,
+    prefix_len,
+    stride,
+    span,
+    obs_step_stride,
+    obs_actor_stride,
+    done_obs_stride,
+    WINDOW:  tl.constexpr,
+    SCENE:   tl.constexpr,
+    BLOCK_S: tl.constexpr
+):
+    row = tl.program_id(0)
+
+    if row >= n_items:
+        return
+
+    flat = tl.load(indices_ptr + row).to(tl.int64)
+    step = flat // agents
+    actor = flat % agents
+
+    end = step + span
+    end_count = tl.load(reset_counts_ptr + (end - 1) * agents + actor)
+
+    offs = tl.arange(0, BLOCK_S)
+    mask = offs < SCENE
+    nan_val = tl.full([BLOCK_S], float("nan"), tl.float32)
+
+    for w in tl.static_range(WINDOW - 1):
+        frame_step = step + w * stride
+        frame_count = tl.load(reset_counts_ptr + frame_step * agents + actor)
+        crossed = frame_count != end_count
+
+        if crossed:
+            vals = nan_val
+        elif frame_step < prefix_len:
+            base = (frame_step * agents + actor) * SCENE
+            vals = tl.load(prefix_ptr + base + offs, mask=mask).to(tl.float32)
+        else:
+            r_step = frame_step - prefix_len
+            base = r_step * obs_step_stride + actor * obs_actor_stride
+            vals = tl.load(obs_ptr + base + offs, mask=mask).to(tl.float32)
+
+        out_base = (row * WINDOW + w) * SCENE
+        tl.store(out_ptr + out_base + offs, vals, mask=mask)
+
+    slot = tl.load(done_slot_ptr + flat)
+
+    if slot >= 0:
+        base = slot.to(tl.int64) * done_obs_stride
+        succ = tl.load(done_obs_ptr + base + offs, mask=mask).to(tl.float32)
+    elif step + 1 < steps:
+        base = (step + 1) * obs_step_stride + actor * obs_actor_stride
+        succ = tl.load(obs_ptr + base + offs, mask=mask).to(tl.float32)
+    else:
+        base = actor * SCENE
+        succ = tl.load(last_scene_ptr + base + offs, mask=mask).to(tl.float32)
+
+    out_base = (row * WINDOW + (WINDOW - 1)) * SCENE
+    tl.store(out_ptr + out_base + offs, succ, mask=mask)
+
+
+def gather_rollout_windows(
+    prefix:       torch.Tensor,
+    observations: torch.Tensor,
+    last_scene:   torch.Tensor,
+    done_obs:     torch.Tensor,
+    done_slot:    torch.Tensor,
+    reset_counts: torch.Tensor,
+    stride:       int,
+    window:       int,
+    indices:      torch.Tensor,
+    scene_size:   int
+) -> torch.Tensor:
+    """Gather strided scene windows directly from rollout storage."""
+    n_items = len(indices)
+    out = torch.empty(
+        (n_items, window, scene_size),
+        dtype=torch.float32,
+        device=observations.device
+    )
+
+    if not n_items:
+        return out
+
+    steps, agents, _ = observations.shape
+    span = stride * (window - 1)
+    block_s = triton.next_power_of_2(scene_size)
+
+    _gather_rollout_windows_kernel[(n_items,)](
+        prefix,
+        observations,
+        last_scene,
+        done_obs,
+        done_slot,
+        reset_counts,
+        indices,
+        out,
+        n_items,
+        steps,
+        agents,
+        prefix.shape[0],
+        stride,
+        span,
+        observations.stride(0),
+        observations.stride(1),
+        done_obs.stride(0),
+        WINDOW=window,
+        SCENE=scene_size,
+        BLOCK_S=block_s,
+        num_warps=2
+    )
+
+    return out
+
+
+@triton.jit
+def _record_diagnostics_kernel(
+    touches_ptr,
+    next_obs_ptr,
+    final_obs_ptr,
+    score_delta_ptr,
+    done_ptr,
+    truncated_ptr,
+    team_sign_ptr,
+    touch_steps_ptr,
+    window_ticks_ptr,
+    window_touches_ptr,
+    counts_ptr,
+    n_sim,
+    obs_stride,
+    frameskip,
+    no_touch_timeout_steps,
+    z_index,
+    ground_index,
+    z_scale,
+    N_CARS:        tl.constexpr,
+    FIXED_WINDOWS: tl.constexpr,
+    BLOCK_S:       tl.constexpr
+):
+    pid = tl.program_id(0)
+    sims = pid * BLOCK_S + tl.arange(0, BLOCK_S)
+    mask_s = sims < n_sim
+
+    is_done = tl.load(done_ptr + sims, mask=mask_s, other=0) != 0
+    is_trunc = tl.load(truncated_ptr + sims, mask=mask_s, other=0) != 0
+    score_delta = tl.load(score_delta_ptr + sims, mask=mask_s, other=0)
+
+    any_touch = tl.zeros([BLOCK_S], dtype=tl.int1)
+    for c in tl.static_range(N_CARS):
+        t_c = tl.load(
+            touches_ptr + sims * N_CARS + c, mask=mask_s, other=0
+        ) != 0
+        any_touch = any_touch | t_c
+
+    ts = tl.load(touch_steps_ptr + sims, mask=mask_s, other=0) + 1
+    ts = tl.where(any_touch, 0, ts)
+    is_timeout = is_trunc & (ts >= no_touch_timeout_steps)
+    ts = tl.where(is_done, 0, ts)
+    tl.store(touch_steps_ptr + sims, ts, mask=mask_s)
+
+    complete = tl.zeros([BLOCK_S], dtype=tl.int1)
+    clear = tl.zeros([BLOCK_S], dtype=tl.int1)
+    if FIXED_WINDOWS:
+        wt = tl.load(window_ticks_ptr + sims, mask=mask_s, other=0) + frameskip
+        complete = wt == 8
+        clear = complete | is_done
+        tl.store(
+            window_ticks_ptr + sims,
+            tl.where(clear, 0, wt),
+            mask=mask_s
+        )
+
+    n_goals = tl.zeros([BLOCK_S], dtype=tl.int32)
+    n_touches = tl.zeros([BLOCK_S], dtype=tl.int32)
+    n_aerial = tl.zeros([BLOCK_S], dtype=tl.int32)
+    n_low = tl.zeros([BLOCK_S], dtype=tl.int32)
+    n_high = tl.zeros([BLOCK_S], dtype=tl.int32)
+
+    for c in tl.static_range(N_CARS):
+        actor = sims * N_CARS + c
+        sign_c = tl.load(team_sign_ptr + c)
+        n_goals += ((score_delta * sign_c) > 0).to(tl.int32)
+
+        if FIXED_WINDOWS:
+            t_c = tl.load(touches_ptr + actor, mask=mask_s, other=0) != 0
+            prev_wt = tl.load(
+                window_touches_ptr + actor, mask=mask_s, other=0
+            ) != 0
+            cur_wt = prev_wt | t_c
+            contacted = cur_wt & complete
+            tl.store(
+                window_touches_ptr + actor,
+                tl.where(clear, 0, cur_wt).to(tl.uint8),
+                mask=mask_s
+            )
+
+            obs_off = actor.to(tl.int64) * obs_stride
+            z_next = tl.load(
+                next_obs_ptr + obs_off + z_index, mask=mask_s, other=0.0
+            )
+            z_fin = tl.load(
+                final_obs_ptr + obs_off + z_index, mask=mask_s, other=0.0
+            )
+            car_z = tl.where(is_done, z_fin, z_next) * z_scale
+
+            g_next = tl.load(
+                next_obs_ptr + obs_off + ground_index, mask=mask_s, other=0.0
+            )
+            g_fin = tl.load(
+                final_obs_ptr + obs_off + ground_index, mask=mask_s, other=0.0
+            )
+            on_ground = tl.where(is_done, g_fin, g_next) > 0.5
+
+            aerial = (~on_ground) & (car_z > 182.5)
+            aer_contact = contacted & aerial
+            high = car_z > 642.775
+
+            n_touches += contacted.to(tl.int32)
+            n_aerial += aer_contact.to(tl.int32)
+            n_low += (aer_contact & (~high)).to(tl.int32)
+            n_high += (aer_contact & high).to(tl.int32)
+
+    m_i = mask_s.to(tl.int32)
+    tl.atomic_add(
+        counts_ptr + 0, (tl.sum(m_i, axis=0) * N_CARS).to(tl.float32)
+    )
+    tl.atomic_add(
+        counts_ptr + 6,
+        tl.sum(tl.where(mask_s, n_goals, 0), axis=0).to(tl.float32)
+    )
+    tl.atomic_add(
+        counts_ptr + 7,
+        (tl.sum((mask_s & is_done).to(tl.int32), axis=0) * N_CARS).to(tl.float32)
+    )
+    tl.atomic_add(
+        counts_ptr + 8,
+        (tl.sum((mask_s & is_timeout).to(tl.int32), axis=0) * N_CARS).to(tl.float32)
+    )
+
+    if FIXED_WINDOWS:
+        tl.atomic_add(
+            counts_ptr + 1,
+            tl.sum(tl.where(mask_s, n_touches, 0), axis=0).to(tl.float32)
+        )
+        tl.atomic_add(
+            counts_ptr + 2,
+            tl.sum(tl.where(mask_s, n_aerial, 0), axis=0).to(tl.float32)
+        )
+        tl.atomic_add(
+            counts_ptr + 3,
+            (tl.sum((mask_s & complete).to(tl.int32), axis=0) * N_CARS).to(
+                tl.float32
+            )
+        )
+        tl.atomic_add(
+            counts_ptr + 4,
+            tl.sum(tl.where(mask_s, n_low, 0), axis=0).to(tl.float32)
+        )
+        tl.atomic_add(
+            counts_ptr + 5,
+            tl.sum(tl.where(mask_s, n_high, 0), axis=0).to(tl.float32)
+        )
+
+
+def record_diagnostics_fused(
+    touches:                torch.Tensor,
+    next_observation:       torch.Tensor,
+    final_observation:      torch.Tensor,
+    score_delta:            torch.Tensor,
+    done:                   torch.Tensor,
+    truncated:              torch.Tensor,
+    team_sign:              torch.Tensor,
+    touch_steps:            torch.Tensor,
+    window_ticks:           torch.Tensor,
+    window_touches:         torch.Tensor,
+    counts_vec:             torch.Tensor,
+    frameskip:              int,
+    no_touch_timeout_steps: int,
+    z_index:                int,
+    ground_index:           int,
+    z_scale:                float,
+    fixed_windows:          bool
+) -> None:
+    """Single-kernel gameplay diagnostic accumulator on CUDA."""
+    n_sim, n_cars = touches.shape
+    block_s = 256
+    _record_diagnostics_kernel[(triton.cdiv(n_sim, block_s),)](
+        touches,
+        next_observation,
+        final_observation,
+        score_delta,
+        done,
+        truncated,
+        team_sign.reshape(-1),
+        touch_steps,
+        window_ticks,
+        window_touches.view(torch.uint8),
+        counts_vec,
+        n_sim,
+        next_observation.stride(0),
+        frameskip,
+        no_touch_timeout_steps,
+        z_index,
+        ground_index,
+        z_scale,
+        N_CARS=n_cars,
+        FIXED_WINDOWS=fixed_windows,
+        BLOCK_S=block_s,
+        num_warps=4
+    )
