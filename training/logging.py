@@ -26,6 +26,7 @@ METRICS = {
     "value/bias":                      "critic/bias",
     "value/rmse":                      "critic/rmse",
     "discriminator/train_loss":        "gaifo/loss",
+    "discriminator/learning_rate":     "gaifo/learning_rate",
     "imitation/reward_per_tick":       "gaifo/reward",
     "imitation/raw_reward_per_tick":   "gaifo/raw_reward",
     "imitation/reward_weight":         "gaifo/imitation_reward_weight",

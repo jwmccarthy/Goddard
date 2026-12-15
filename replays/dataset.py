@@ -7,9 +7,10 @@ import numpy as np
 import torch
 
 from replays import layout
+from replays.cache import ReplayTensorCache
 from replays.confidence import load_confidence
 from replays.quality import motion_discontinuities
-from replays.reconstruction import VERSION
+from replays.reconstruction import SUPPORTED_VERSIONS
 from replays.results import winning_perspectives
 
 FrameArray = TypeVar("FrameArray", np.ndarray, torch.Tensor)
@@ -114,11 +115,11 @@ def stationary_kickoff_frames(scene: FrameArray, n_cars: int) -> FrameArray:
 
 
 def replay_pairs(
-    path:            Path,
-    team_size:       int,
-    stride:          int,
-    limit:           int | None,
-    window_length:   int = 2
+    path:          Path,
+    team_size:     int,
+    stride:        int,
+    limit:         int | None,
+    window_length: int = 2
 ) -> tuple[np.ndarray, np.ndarray] | None:
     rows = np.load(path, mmap_mode="r", allow_pickle=False)
 
@@ -141,7 +142,9 @@ def replay_pairs(
     n_cars = layout.team_car_count(team_size)
     scene = np.array(rows[:count, :scene_size], dtype=np.float32)
 
-    demoed = (scene[:, layout.BALL_SIZE + 17 :: layout.CAR_SIZE] > 0.5)
+    demoed = (
+        scene[:, layout.BALL_SIZE + 17 : scene_size : layout.CAR_SIZE] > 0.5
+    )
     demoed = demoed.any(-1)
     affected = demoed | np.concatenate(([False], demoed[:-1]))
 
@@ -159,10 +162,12 @@ def replay_pairs(
     bad |= discontinuity
     bad |= stationary_kickoff_frames(scene, n_cars)
 
-    if meta["reconstruction"]["version"] != VERSION:
+    version = meta["reconstruction"]["version"]
+
+    if version not in SUPPORTED_VERSIONS:
         raise ValueError(f"unsupported replay reconstruction: {path}")
 
-    quality = load_confidence(path, len(rows), n_cars, VERSION)
+    quality = load_confidence(path, len(rows), n_cars, version)
     bad |= quality["unsafe"][:count].any(1)
 
     if meta["goal_terminal"] and count == len(rows):
@@ -173,6 +178,25 @@ def replay_pairs(
     valid = cumulative[candidates + 1] == cumulative[candidates - span]
 
     return (scene, candidates[valid]) if valid.any() else None
+
+
+def _expert_cache(paths: list[Path], recipe: dict) -> ReplayTensorCache:
+    root = Path(__file__).parent
+    sources = tuple(
+        root / name
+        for name in (
+            "dataset.py",
+            "layout.py",
+            "confidence.py",
+            "quality.py",
+            "results.py",
+            "reconstruction.py",
+            "timing.py",
+            "utils.py"
+        )
+    )
+
+    return ReplayTensorCache("expert", paths, recipe, sources)
 
 
 class ExpertDataset:
@@ -188,7 +212,10 @@ class ExpertDataset:
         seed:             int = 0,
         window_length:    int = 2,
         holdout_fraction: float = 0.0,
-        holdout:          bool = False
+        holdout:          bool = False,
+        cache:            bool = False,
+        unknown_results:  bool = False,
+        storage_dtype:    torch.dtype | None = None
     ) -> None:
         if frameskip < 1 or frameskip % layout.PARSED_FRAMESKIP:
             raise ValueError("discriminator spacing must match replay cadence")
@@ -197,32 +224,63 @@ class ExpertDataset:
         self.window_length = window_length
         self.span = self.stride * (window_length - 1)
 
-        self.offsets = torch.arange(-self.span, 1, self.stride, device=device)
+        target = torch.device(device)
+        frame_dtype = storage_dtype if storage_dtype is not None else torch.float32
 
         _, paths = replay_paths(directory, team_size)
-        paths = winning_perspectives(paths, parsed_directory(directory))
+        paths = winning_perspectives(
+            paths, parsed_directory(directory), unknown=unknown_results
+        )
 
         if holdout_fraction:
             train, reserved = split_expert_matches(paths, holdout_fraction)
             paths = reserved if holdout else train
 
         if not paths:
-            raise ValueError(
-                f"no known winning replay perspectives in {directory}; "
-                "match results and player teams are required"
-            )
+            raise ValueError(f"no eligible expert replay perspectives in {directory}")
 
         if frame_limit is not None:
             np.random.default_rng(seed).shuffle(paths)
 
-        chunks, ends = self.load_pairs(paths, team_size, frame_limit)
+        recipe = {
+            "team_size":        team_size,
+            "frameskip":        frameskip,
+            "frame_limit":      frame_limit,
+            "seed":             seed,
+            "window_length":    window_length,
+            "holdout_fraction": holdout_fraction,
+            "holdout":          holdout,
+            "unknown_results":  unknown_results
+        }
+        store = _expert_cache(paths, recipe) if cache else None
+        data = store.load() if store is not None else None
 
-        if not chunks:
-            raise ValueError(f"no valid discriminator windows in {directory}")
+        if data is None:
+            chunks, ends = self.load_pairs(paths, team_size, frame_limit)
 
-        self.frames = torch.from_numpy(np.concatenate(chunks)).to(device)
-        self.ends = torch.as_tensor(np.concatenate(ends), device=device)
-        self.generator = torch.Generator(device=device).manual_seed(seed)
+            if not chunks:
+                raise ValueError(f"no valid discriminator windows in {directory}")
+
+            data = {
+                "frames": torch.from_numpy(np.concatenate(chunks)),
+                "ends":   torch.from_numpy(np.concatenate(ends))
+            }
+
+            if store is not None:
+                store.save(data)
+
+        end_dtype = (
+            torch.int32
+            if target.type == "cuda" and len(data["frames"]) < 2**31
+            else torch.int64
+        )
+
+        self.frames = data["frames"].to(device=target, dtype=frame_dtype)
+        self.ends = data["ends"].to(device=target, dtype=end_dtype)
+        self.offsets = torch.arange(
+            -self.span, 1, self.stride, dtype=end_dtype, device=target
+        )
+        self.generator = torch.Generator(device=target).manual_seed(seed)
 
     def load_pairs(
         self,
@@ -258,7 +316,7 @@ class ExpertDataset:
 
         return chunks, ends
 
-    def sample(self, count: int) -> torch.Tensor:
+    def sample_raw(self, count: int) -> torch.Tensor:
         choices = torch.randint(
             len(self.ends),
             (count,),
@@ -270,6 +328,11 @@ class ExpertDataset:
         indices = ends[:, None] + self.offsets
 
         return self.frames[indices]
+
+    def sample(self, count: int) -> torch.Tensor:
+        batch = self.sample_raw(count)
+
+        return batch.float() if batch.dtype != torch.float32 else batch
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         return {

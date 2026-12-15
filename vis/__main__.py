@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
+import sys
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +30,18 @@ class ViewerHandler(SimpleHTTPRequestHandler):
         self.match = match
         super().__init__(*args, directory=str(WEB_ROOT), **kwargs)
 
+    def _next_frame(self, revision: int) -> tuple[int, str | None]:
+        with self.match.condition:
+            self.match.condition.wait_for(
+                lambda: (
+                    self.match.revision != revision
+                    or self.match.stopped.is_set()
+                ),
+                timeout=5
+            )
+
+            return (self.match.revision, self.match.data)
+
     def do_GET(self) -> None:
         if self.path.split("?", 1)[0] != "/state":
             return super().do_GET()
@@ -45,13 +59,7 @@ class ViewerHandler(SimpleHTTPRequestHandler):
 
         try:
             while not self.match.stopped.is_set():
-                with self.match.condition:
-                    self.match.condition.wait_for(
-                        lambda: self.match.revision != revision or self.match.stopped.is_set(),
-                        timeout=5
-                    )
-                    revision, data = (self.match.revision, self.match.data)
-
+                revision, data = self._next_frame(revision)
                 message = f"data: {data}\n\n" if data else ": waiting\n\n"
 
                 self.wfile.write(message.encode())
@@ -100,14 +108,36 @@ class ViewerHandler(SimpleHTTPRequestHandler):
         return
 
 
-def main() -> None:
-    configure_logging()
+def _normalize_sample_flag(argv: list[str]) -> list[str]:
+    """Allow a bare --sample before the positional checkpoint."""
+    normalized = list(argv)
 
+    for index, (option, value) in enumerate(zip(normalized, normalized[1:])):
+        if option != "--sample":
+            continue
+
+        try:
+            float(value)
+        except ValueError:
+            normalized[index] = "--sample=1"
+
+    return normalized
+
+
+def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Watch a Goddard checkpoint in the browser.")
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--seed", type=int, default=0)
 
-    parser.add_argument("--sample", action="store_true")
+    parser.add_argument(
+        "--sample", nargs="?", type=float, const=1.0, default=0.0,
+        metavar="TEMPERATURE",
+        help=(
+            "Sample actions at this temperature (default: 1 when supplied). "
+            "Lower values favor likely actions. Omit the flag or use 0 for "
+            "greedy playback."
+        )
+    )
     parser.add_argument("--replay-seed", type=int)
     parser.add_argument("--port", type=int, default=8000)
 
@@ -119,7 +149,17 @@ def main() -> None:
 
     parser.add_argument("--replay-dir", type=Path)
 
-    args = parser.parse_args()
+    args = parser.parse_args(_normalize_sample_flag(sys.argv[1:]))
+
+    if not math.isfinite(args.sample) or args.sample < 0:
+        parser.error("--sample temperature must be finite and nonnegative")
+
+    return args
+
+
+def main() -> None:
+    configure_logging()
+    args = parse_arguments()
 
     match = Match(
         args.checkpoint,

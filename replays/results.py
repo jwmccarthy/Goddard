@@ -1,16 +1,19 @@
-"""Match winners and player teams for discriminator expert selection."""
+"""Point and match outcomes for discriminator expert selection."""
 
 import json
 import logging
-import os
-import subprocess
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from rlgym_tools.rocket_league.replays import parsed_replay
+import numpy as np
 
-from replays.utils import file_sha256
+from replays import layout
+
+GOAL_LINE_Y = 5120.0
+BALL_RADIUS = 92.75
+GOAL_TRIGGER_Y = GOAL_LINE_Y + BALL_RADIUS
+GOAL_MOUTH_X = 950.0
+GOAL_MOUTH_Z = 700.0
+GRAVITY = 650.0
 
 
 def winning_team(metadata: dict) -> int | None:
@@ -26,154 +29,92 @@ def winning_team(metadata: dict) -> int | None:
     return int(scores[1] > scores[0])
 
 
-def player_results(metadata: dict) -> dict[str, bool]:
-    winner = winning_team(metadata)
-
-    if winner is None:
-        return {}
-
-    results = {}
-
-    for player in metadata.get("players", []):
-        identity = player.get("unique_id")
-        orange = player.get("is_orange")
-
-        if identity is None or type(orange) is not bool:
-            continue
-
-        results[str(identity)] = int(orange) == winner
-
-    return results
-
-
-def replay_result(root: Path, identity: str) -> dict[str, bool]:
-    raw = root / "raw" / f"{identity}.replay"
-
-    if not raw.is_file():
-        return {}
-
-    cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    cache = cache_dir / "goddard" / "replay-results" / f"{file_sha256(raw)}.json"
-
-    cached = read_cache(cache)
-
-    if cached is not None:
-        return cached
-
-    results = player_results(decode_metadata(raw))
-    write_cache(cache, results)
-
-    return results
-
-
-def read_cache(cache: Path) -> dict[str, bool] | None:
-    if not cache.is_file():
+def infer_goal_outcome(path: Path) -> str | None:
+    """Recover goal outcome from the final ball state if the goal frame was clipped."""
+    if not path.is_file():
         return None
 
     try:
-        data = json.loads(cache.read_text())
+        rows = np.load(path, mmap_mode="r", allow_pickle=False)
     except (OSError, ValueError):
         return None
 
-    if isinstance(data, dict) and all(
-        isinstance(key, str) and type(value) is bool
-        for key, value in data.items()
-    ):
-        return data
+    if rows.ndim != 2 or len(rows) == 0 or rows.shape[1] < 6:
+        return None
+
+    pos = np.asarray(rows[-1, 0:3], dtype=np.float64) * layout.POSITION_SCALE
+    vel = np.asarray(rows[-1, 3:6], dtype=np.float64) * layout.BALL_VELOCITY_SCALE
+
+    if not (np.isfinite(pos).all() and np.isfinite(vel).all()):
+        return None
+
+    # Past the goal plane inside the goal mouth (ego attacks +Y).
+    if abs(pos[1]) > 5050.0 and abs(pos[0]) < GOAL_MOUTH_X and pos[2] < GOAL_MOUTH_Z:
+        return "scored" if pos[1] > 0 else "conceded"
+
+    # Within ~1-2 replay frames (<=0.15s) of crossing the goal trigger line.
+    if pos[1] * vel[1] <= 0 or abs(vel[1]) <= 100.0:
+        return None
+
+    target_y = GOAL_TRIGGER_Y if pos[1] > 0 else -GOAL_TRIGGER_Y
+    dt = (target_y - pos[1]) / vel[1]
+
+    if not 0.0 <= dt <= 0.15:
+        return None
+
+    ex = pos[0] + vel[0] * dt
+    ez = pos[2] + vel[2] * dt - 0.5 * GRAVITY * dt * dt
+
+    if abs(ex) < GOAL_MOUTH_X and -50.0 <= ez < GOAL_MOUTH_Z:
+        return "scored" if pos[1] > 0 else "conceded"
 
     return None
 
 
-def decode_metadata(raw: Path) -> dict:
-    with TemporaryDirectory(prefix="goddard-replay-") as temporary:
-        subprocess.run(
-            [
-                parsed_replay._default_executable,
-                "--skip-data-frames", "--skip-analysis", "parquet",
-                "-i", str(raw), "-o", temporary
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=parsed_replay.ENV,
-            timeout=60,
-            check=True
-        )
+def winning_perspectives(
+    paths:     list[Path],
+    directory: Path,
+    unknown:   bool = False
+) -> list[Path]:
+    """Select perspectives whose period ended in a won point (scored goal)."""
 
-        return json.loads((Path(temporary) / "metadata.json").read_text())
-
-
-def write_cache(cache: Path, results: dict[str, bool]) -> None:
-    try:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-
-        with TemporaryDirectory(dir=cache.parent) as temporary:
-            path = Path(temporary) / "result.json"
-            path.write_text(json.dumps(results))
-            path.replace(cache)
-    except OSError as error:
-        logging.warning("Could not cache replay result: %s", error)
-
-
-def winning_perspectives(paths: list[Path], directory: Path) -> list[Path]:
-    """Select only known match-winning ego perspectives, never reset data."""
-
-    root = directory.parent if directory.name == "parsed" else directory
-    selected = []
-    pending: dict[str, list[tuple[Path, str]]] = {}
-    losing = 0
+    del directory
+    selected, unresolved = [], []
+    conceded = 0
+    no_goal = 0
 
     for path in paths:
         metadata = path.with_suffix(".json")
         values = json.loads(metadata.read_text()) if metadata.is_file() else {}
+        has_outcome = "goal_outcome" in values
+        outcome = values.get("goal_outcome")
 
-        if "ego_won" in values:
-            if values["ego_won"] is True:
-                selected.append(path)
-            elif values["ego_won"] is False:
-                losing += 1
+        if outcome is None:
+            outcome = infer_goal_outcome(path)
 
-            continue
-
-        parts = path.stem.split("-", 2)
-
-        if len(parts) != 3:
-            continue
-
-        pending.setdefault(parts[2], []).append((path, parts[0]))
-
-    def load(identity: str) -> dict[str, bool]:
-        try:
-            return replay_result(root, identity)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            logging.warning(
-                "Cannot determine replay result %s: %s", identity, error
-            )
-
-            return {}
-
-    if pending:
-        logging.info("Resolving winners for %s replays.", f"{len(pending):,}")
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            for identity, results in zip(pending, executor.map(load, pending)):
-                for path, ego in pending[identity]:
-                    if results.get(ego) is True:
-                        selected.append(path)
-                    elif results.get(ego) is False:
-                        losing += 1
-
-    selected.sort()
-    unknown = len(paths) - len(selected) - losing
+        if outcome == "scored":
+            selected.append(path)
+        elif outcome == "conceded":
+            conceded += 1
+        elif has_outcome:
+            no_goal += 1
+        else:
+            unresolved.append(path)
 
     logging.info(
-        "Expert perspectives: %s winning, %s losing, %s unknown.",
-        f"{len(selected):,}", f"{losing:,}", f"{unknown:,}"
+        "Expert perspectives: %s scored, %s conceded, %s no-goal, %s unknown.",
+        f"{len(selected):,}",
+        f"{conceded:,}",
+        f"{no_goal:,}",
+        f"{len(unresolved):,}"
     )
 
     if unknown:
+        selected.extend(unresolved)
+    elif unresolved:
         logging.warning(
-            "Excluded %s expert perspectives with tied or unknown results.",
-            f"{unknown:,}"
+            "Excluded %s expert perspectives with unknown point outcomes.",
+            f"{len(unresolved):,}"
         )
 
-    return selected
+    return sorted(selected)

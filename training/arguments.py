@@ -142,9 +142,12 @@ def add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
     add_switches(
         runtime,
         {
-            "bf16":        True,
-            "compile":     True,
-            "cuda_graphs": True
+            "bf16":              True,
+            "compile":           True,
+            "compile_autotune":  False,
+            "cuda_graphs":       True,
+            "replay_cache":      True,
+            "startup_preflight": True
         }
     )
 

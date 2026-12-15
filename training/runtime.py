@@ -25,6 +25,7 @@ from training.schedules import (
 )
 from training.self_play import OpponentPool
 from training.setup import compile_functions, prepare
+from training.startup import gpu_preflight
 from training.tensors import autocast, compilation_mode, plain_tensor
 
 if TYPE_CHECKING:
@@ -41,15 +42,25 @@ def replay_resets(
     if not args.replay_reset_fraction:
         return None
 
+    use_bank = env.device.type == "cuda"
+
     data = ReplayResetDataset(
         args.replay_dir,
         args.team_size,
         env.device,
         max_states=args.replay_reset_size,
-        seed=args.seed
+        seed=args.seed,
+        cache=args.replay_cache,
+        host_storage=use_bank
     )
 
-    provider = ReplayResetProvider(data, args.replay_reset_fraction, args.seed)
+    provider = ReplayResetProvider(
+        data,
+        args.replay_reset_fraction,
+        args.seed,
+        device=env.device,
+        bank_size=65_536 if use_bank else None
+    )
 
     env.reset_state_provider = provider
     logging.info("Replay resets: %s states.", f"{len(data.frames):,}")
@@ -77,18 +88,49 @@ class TrainingRun:
         finally:
             self.resources.close()
 
+    def _configure_reward(self, fast_env: bool) -> None:
+        if fast_env:
+            self.diagnostics = self.gameplay.record_from_observations
+
+            return
+
+        self.diagnostics = None
+        reward: Callable[..., Any] = self.gameplay
+
+        if self.algorithm == "residual":
+            reward = ResidualReward(self.gameplay, self.args)
+
+        if self.args.compile and self.algorithm in ("gaifo", "residual"):
+            reward = torch.compile(
+                reward,
+                fullgraph=True,
+                mode=compilation_mode(
+                    cuda_graphs=False,
+                    autotune=self.args.compile_autotune
+                )
+            )
+
+        self.env.register_reward(reward)
+
     def initialize(self) -> None:
         try:
             shaping = (
                 self.algorithm == "ppo"
                 or self.args.gameplay_reward_weight > 0
             )
+            fast_env = not shaping and self.algorithm != "residual"
 
             self.env, self.agent, self.optimizer, self.rollout = prepare(
-                self.args, shaping
+                self.args, shaping, fast_env=fast_env
             )
 
             self.resources.callback(self.env.close)
+
+            if self.args.startup_preflight:
+                gpu_preflight(
+                    self.args, self.agent, self.env, self.algorithm
+                )
+
             self.resets = replay_resets(self.args, self.env)
 
             self.gameplay = GameplayDiagnostics(
@@ -102,60 +144,55 @@ class TrainingRun:
                 shaping=shaping
             )
 
-            reward = self.gameplay
-
-            if self.algorithm == "residual":
-                reward = ResidualReward(self.gameplay, self.args)
-
-            if self.args.compile and self.algorithm in ("gaifo", "residual"):
-                reward = torch.compile(
-                    reward,
-                    fullgraph=True,
-                    mode=compilation_mode(cuda_graphs=False)
-                )
-
-            self.env.register_reward(reward)
+            self._configure_reward(fast_env)
         except BaseException:
             self.resources.close()
 
             raise
 
-    def start(self) -> torch.Tensor:
+    def _restore_resume(self) -> None:
         self.payload = None
         self.step = 0
 
-        if self.args.resume:
-            self.payload = load_checkpoint(
-                self.args.resume,
-                self.agent,
-                self.optimizer
-            )
+        if not self.args.resume:
+            return
 
-            self.step = self.payload["step"]
+        self.payload = load_checkpoint(
+            self.args.resume,
+            self.agent,
+            self.optimizer
+        )
+        self.step = self.payload["step"]
+        reset_rng = self.payload["replay_reset_rng"]
 
-            reset_rng = self.payload["replay_reset_rng"]
+        if self.resets is not None and reset_rng is not None:
+            self.resets.generator.set_state(reset_rng)
 
-            if self.resets is not None and reset_rng is not None:
-                self.resets.generator.set_state(reset_rng)
+    def _build_opponent_pool(self) -> OpponentPool | None:
+        if (
+            self.algorithm != "residual"
+            or not self.args.opponent_historical_fraction
+        ):
+            return None
 
-        self.pool = None
+        pool = OpponentPool(
+            self.agent,
+            self.args,
+            self.env.device,
+            self.step
+        )
 
         if (
-            self.algorithm == "residual"
-            and self.args.opponent_historical_fraction
+            self.payload is not None
+            and self.payload["opponent_pool"] is not None
         ):
-            self.pool = OpponentPool(
-                self.agent,
-                self.args,
-                self.env.device,
-                self.step
-            )
+            pool.load_state_dict(self.payload["opponent_pool"])
 
-            if (
-                self.payload is not None
-                and self.payload["opponent_pool"] is not None
-            ):
-                self.pool.load_state_dict(self.payload["opponent_pool"])
+        return pool
+
+    def start(self) -> torch.Tensor:
+        self._restore_resume()
+        self.pool = self._build_opponent_pool()
 
         self.policy, self.loss, self.gae = compile_functions(
             self.agent,
@@ -163,14 +200,11 @@ class TrainingRun:
         )
 
         self.directory = run_directory(self.args, self.algorithm)
-
-        self.writer = SummaryWriter(
-            self.directory,
-            purge_step=(
-                self.step * self.args.frameskip + 1 if self.args.resume else None
-            )
+        purge = (
+            self.step * self.args.frameskip + 1 if self.args.resume else None
         )
 
+        self.writer = SummaryWriter(self.directory, purge_step=purge)
         self.resources.callback(self.writer.close)
         self.writer.add_text("configuration", str(vars(self.args)))
 
@@ -178,13 +212,13 @@ class TrainingRun:
             self.algorithm.upper(),
             self.args.timesteps
         )
-
         self.resources.callback(self.progress.stop)
 
-        self.gamma_tensor = None
-
-        if self.args.gamma_end is not None:
-            self.gamma_tensor = torch.empty((), device=self.env.device)
+        self.gamma_tensor = (
+            torch.empty((), device=self.env.device)
+            if self.args.gamma_end is not None
+            else None
+        )
 
         observation = plain_tensor(self.env.reset())
 
@@ -233,6 +267,7 @@ class TrainingRun:
             observation,
             self.args,
             self.pool,
+            diagnostics=self.diagnostics,
             **kwargs
         )
 

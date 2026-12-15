@@ -15,6 +15,7 @@ from training.arguments import (
 )
 from training.checkpoints import read_checkpoint
 from training.discriminator import (
+    DEFAULT_FORWARD_KL_POOLING,
     Discriminator,
     adapt_window_state,
     check_discriminator_state,
@@ -29,26 +30,30 @@ def train(run: TrainingRun) -> None:
     imitation = Imitation(args, run.env)
     observation = run.start()
 
-    imitation.start(observation, run.payload)
+    imitation.start(observation, run.payload, rollout=run.rollout)
 
     while run.step < args.timesteps:
         started = time.perf_counter()
         gamma = run.schedule()
+        disc_lr = imitation.schedule(run.step)
         gae_gamma = run.discount(gamma, scaled=True)
 
         observation = run.collect(observation, transitions=imitation.scenes)
         metrics = imitation.update(run.rollout)
+        metrics["discriminator/learning_rate"] = disc_lr
 
         run.estimate_advantages(observation, gae_gamma, args.reward_gae_lambda)
 
         metrics.update(run.update_policy())
         run.add_common_metrics(metrics, gamma)
 
-        if run.finish(metrics, started):
-            run.save(**imitation.state_dict())
+        if not run.finish(metrics, started):
+            continue
 
-            for name, value in imitation.holdout_metrics(run.rollout).items():
-                run.writer.add_scalar(name, value, run.step * args.frameskip)
+        run.save(**imitation.state_dict())
+
+        for name, value in imitation.holdout_metrics(run.rollout).items():
+            run.writer.add_scalar(name, value, run.step * args.frameskip)
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -138,6 +143,7 @@ def add_gaifo_arguments(parser: argparse.ArgumentParser) -> None:
         {
             "discriminator_motion_noise_scale":        0.001,
             "discriminator_angular_noise_scale":       math.radians(0.5),
+            "discriminator_boost_noise_scale":         0.015,
             "discriminator_learning_rate":             3e-4,
             "discriminator_ratio_cap":                 10.0,
             "discriminator_batch_size":                65_536,
@@ -146,6 +152,15 @@ def add_gaifo_arguments(parser: argparse.ArgumentParser) -> None:
             "gameplay_reward_weight":                  0.0,
             "goal_reward_weight":                      0.0
         }
+    )
+
+    group.add_argument(
+        "--discriminator-learning-rate-end",
+        type=float,
+        help=(
+            "Linearly anneal discriminator learning rate to this value over "
+            "timesteps (default: follow the policy learning-rate schedule)."
+        )
     )
 
     group.add_argument(
@@ -178,10 +193,14 @@ def add_gaifo_arguments(parser: argparse.ArgumentParser) -> None:
     add_switches(
         group,
         {
-            "discriminator_boost":               True,
-            "discriminator_mirror":              True,
-            "discriminator_round_boost":         True,
-            "discriminator_integrate_positions": False
+            "discriminator_boost":                 True,
+            "discriminator_car_angular_velocity":  False,
+            "discriminator_linear_velocity":       False,
+            "discriminator_mirror":                True,
+            "discriminator_round_boost":           False,
+            "discriminator_integrate_positions":   False,
+            "discriminator_mask_demo_transitions": True,
+            "discriminator_unknown_results":       False
         }
     )
 
@@ -202,10 +221,45 @@ def add_gaifo_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
     group.add_argument(
+        "--discriminator-heads",
+        choices=("nested", "nested-no-ego", "global"),
+        default="nested",
+        help=(
+            "Nested views (default) add the ball, teammates if present, and "
+            "opponents. Nested-no-ego starts at ego-ball and omits the "
+            "car-only head. Global uses only the full-scene head."
+        )
+    )
+
+    group.add_argument(
         "--discriminator-reward",
-        choices=("softplus", "log", "amp", "forward-kl"),
-        default="softplus",
-        help="Discriminator reward: softplus, log, amp, or forward-kl."
+        choices=("hellinger", "softplus", "log", "logit", "amp", "forward-kl"),
+        default="hellinger",
+        help=(
+            "Discriminator reward: hellinger (default, squared Hellinger), "
+            "softplus, log, logit, amp, or forward-kl."
+        )
+    )
+
+    group.add_argument(
+        "--discriminator-forward-kl-pooling",
+        choices=("logit", "probability", "odds"),
+        default=DEFAULT_FORWARD_KL_POOLING,
+        help=(
+            "Average individually capped head odds (default), or average "
+            "logits or probabilities before converting to capped odds."
+        )
+    )
+
+    group.add_argument(
+        "--discriminator-downside-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Scale negative per-head discriminator rewards (logit < 0) by a "
+            "factor in [0, 1] while keeping full positive upside (default: 1.0, "
+            "disabled). Supported for hellinger, forward-kl, and logit rewards."
+        )
     )
 
     group.add_argument(
@@ -235,10 +289,10 @@ def add_gaifo_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def check_imitation_resume(
-    parser:    argparse.ArgumentParser,
-    args:      argparse.Namespace,
-    payload:   dict[str, Any],
-    previous:  dict[str, Any]
+    parser:   argparse.ArgumentParser,
+    args:     argparse.Namespace,
+    payload:  dict[str, Any],
+    previous: dict[str, Any]
 ) -> None:
     old_fraction = previous["discriminator_holdout_fraction"]
 
@@ -253,6 +307,7 @@ def check_imitation_resume(
         args,
         previous,
         (
+            "discriminator_heads",
             "discriminator_hidden_size",
             "discriminator_layers",
             "discriminator_integrate_positions"
@@ -260,12 +315,10 @@ def check_imitation_resume(
     )
 
     old_window = previous["discriminator_window_length"]
-    resized = args.discriminator_window_length != old_window
-
     module = Discriminator(args, 2 * args.team_size)
 
     try:
-        if resized:
+        if args.discriminator_window_length != old_window:
             adapt_window_state(payload["discriminator"], module, old_window)
         else:
             check_discriminator_state(payload["discriminator"], module)
@@ -283,6 +336,37 @@ def check_imitation_arguments(
     if args.discriminator_holdout_samples < 1:
         parser.error("discriminator holdout samples must be positive")
 
+    if args.discriminator_boost_noise_scale < 0:
+        parser.error("discriminator boost noise scale must be non-negative")
+
+    if (
+        args.discriminator_learning_rate_end is not None
+        and args.discriminator_learning_rate_end < 0
+    ):
+        parser.error(
+            "discriminator learning rate end must be non-negative"
+        )
+
+    default_pooling = parser.get_default("discriminator_forward_kl_pooling")
+
+    if (
+        args.discriminator_reward != "forward-kl"
+        and args.discriminator_forward_kl_pooling != default_pooling
+    ):
+        parser.error("forward-KL pooling requires --discriminator-reward forward-kl")
+
+    if not 0.0 <= args.discriminator_downside_scale <= 1.0:
+        parser.error("discriminator downside scale must be in [0, 1]")
+
+    if (
+        args.discriminator_downside_scale != 1.0
+        and args.discriminator_reward not in ("hellinger", "forward-kl", "logit")
+    ):
+        parser.error(
+            "discriminator downside scale requires hellinger, forward-kl, or "
+            "logit reward"
+        )
+
 
 def resolve_gaifo_defaults(args: argparse.Namespace) -> None:
     if args.imitation_reward_weight is None:
@@ -293,9 +377,13 @@ def resolve_gaifo_defaults(args: argparse.Namespace) -> None:
 
     args.discriminator_amp_reward = args.discriminator_reward == "amp"
     args.discriminator_log_reward = args.discriminator_reward == "log"
+    args.discriminator_logit_reward = args.discriminator_reward == "logit"
 
     args.discriminator_forward_kl_reward = (
         args.discriminator_reward == "forward-kl"
+    )
+    args.discriminator_hellinger_reward = (
+        args.discriminator_reward == "hellinger"
     )
 
     args.reward_gae_lambda = args.gae_lambda ** (args.frameskip / 4)

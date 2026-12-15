@@ -49,24 +49,30 @@ BLUE_PADS = CARL_TO_RLGYM_PAD
 ORANGE_PADS = CARL_TO_RLGYM_PAD[MIRRORED_PAD]
 
 
+def _load_raw_replay(
+    path:         Path,
+    carball_path: Path | None
+) -> ParsedReplay | None:
+    with TemporaryDirectory() as temporary:
+        result = parsed_replay.process_replay(
+            str(path),
+            temporary,
+            carball_path=str(carball_path) if carball_path else None,
+            skip_existing=False
+        )
+
+        if result.returncode:
+            return None
+
+        return ParsedReplay.load(Path(temporary) / path.stem)
+
+
 def load_replay(path: Path, carball_path: Path | None = None) -> ParsedReplay | None:
     try:
         if path.suffix == ".replay":
-            with TemporaryDirectory() as temporary:
-                result = parsed_replay.process_replay(
-                    str(path),
-                    temporary,
-                    carball_path=str(carball_path) if carball_path else None,
-                    skip_existing=False
-                )
-
-                if result.returncode:
-                    return None
-
-                return ParsedReplay.load(Path(temporary) / path.stem)
+            return _load_raw_replay(path, carball_path)
 
         return ParsedReplay.load(path)
-
     except (FileNotFoundError, ValueError, RuntimeError):
         return None
 
@@ -77,7 +83,7 @@ def active_frames(
     metadata:    dict | None = None,
     diagnostics: list | None = None
 ) -> list[list[tuple[ReplayFrame, dict]]]:
-    times = replay.game_df["time"].to_numpy() * 120.0
+    times = replay.game_df["time"].to_numpy(dtype=np.float64) * 120.0
     periods = replay.analyzer["gameplay_periods"]
     segments: list[list[tuple[ReplayFrame, dict]]] = [[] for _ in periods]
 
@@ -254,6 +260,42 @@ def team_ordered_ids(cars: dict, ego_id: str) -> list[str]:
     )
 
 
+def _write_period_perspective(
+    samples:        list[tuple[ReplayFrame, dict]],
+    car_ids:        list[str],
+    team_size:      int,
+    ego_id:         str,
+    ego_team:       int,
+    winner:         int | None,
+    period:         int,
+    name:           str,
+    output_dir:     Path,
+    reconstruction: PeriodReconstruction
+) -> bool:
+    quality: dict = {}
+    result = parse_period(
+        samples, car_ids, team_size, ego_team, reconstruction, quality
+    )
+
+    if result is None:
+        return False
+
+    rows, metadata = result
+    metadata["ego_team"] = ego_team
+    metadata["winner_team"] = winner
+    metadata["ego_won"] = (
+        ego_team == winner if winner is not None else None
+    )
+
+    path = output_dir / f"{ego_id}-{period}-{name}.npy"
+    np.save(path, rows)
+
+    metadata["reconstruction"] = write_confidence(path, quality)
+    path.with_suffix(".json").write_text(json.dumps(metadata) + "\n")
+
+    return True
+
+
 def parse_replay(
     replay:          ParsedReplay,
     name:            str,
@@ -292,42 +334,28 @@ def parse_replay(
     written = 0
 
     for period, samples in enumerate(segments):
-        if not samples:
+        if not samples or period not in native:
             continue
 
         cars = samples[0][0].state.cars
+        reconstruction = native[period]
 
         for ego_id, ego in cars.items():
             car_ids = team_ordered_ids(cars, ego_id)
-            quality = {}
-
-            if period not in native:
-                continue
-
-            result = parse_period(
-                samples, car_ids, team_size, ego.team_num,
-                native[period], quality
+            written += int(
+                _write_period_perspective(
+                    samples,
+                    car_ids,
+                    team_size,
+                    ego_id,
+                    ego.team_num,
+                    winner,
+                    period,
+                    name,
+                    output_dir,
+                    reconstruction
+                )
             )
-
-            if result is None:
-                continue
-
-            rows, metadata = result
-            metadata["ego_team"] = ego.team_num
-            metadata["winner_team"] = winner
-
-            metadata["ego_won"] = (
-                ego.team_num == winner if winner is not None else None
-            )
-
-            path = output_dir / f"{ego_id}-{period}-{name}.npy"
-            np.save(path, rows)
-
-            metadata["reconstruction"] = write_confidence(path, quality)
-
-            path.with_suffix(".json").write_text(json.dumps(metadata) + "\n")
-
-            written += 1
 
     return written
 
@@ -380,13 +408,16 @@ def parse_period(
     if not np.isfinite(rows).all():
         return None
 
+    scoring_team = last.scoring_team if terminal else getattr(
+        samples[-1][0], "next_scoring_team", None
+    )
+
     outcome = None
 
-    if terminal:
-        if last.scoring_team not in (0, 1):
-            raise ValueError("goal frame has no valid scoring team")
-
-        outcome = "scored" if last.scoring_team == ego_team else "conceded"
+    if scoring_team in (0, 1):
+        outcome = "scored" if scoring_team == ego_team else "conceded"
+    elif terminal:
+        raise ValueError("goal frame has no valid scoring team")
 
     metadata = {
         "frameskip":       layout.PARSED_FRAMESKIP,
@@ -428,68 +459,76 @@ def is_parsed(
     )
 
 
-def parse_path(job: tuple) -> tuple[str, str]:
-    record, output_path, *options = job
-
-    reconstruction = options[0] if options else VERSION
-    carball_path = options[1] if len(options) > 1 else None
-
+def _parse_record(
+    record:         dict,
+    output_dir:     Path,
+    reconstruction: str,
+    carball_path:   Path | None
+) -> str:
     path = Path(record["raw"])
     uid = record["id"]
-    output_dir = Path(output_path)
     report_path = output_dir / "reports" / f"{uid}.json"
 
-    try:
-        checksum = file_sha256(path)
-        decoder_sha256 = file_sha256(carball_path) if carball_path else None
+    checksum = file_sha256(path)
+    decoder_sha256 = file_sha256(carball_path) if carball_path else None
 
-        if is_parsed(
-            report_path, output_dir, checksum, decoder_sha256, reconstruction
-        ):
-            return (path.name, "skipped")
+    if is_parsed(
+        report_path, output_dir, checksum, decoder_sha256, reconstruction
+    ):
+        return "skipped"
 
-        replay = load_replay(path, carball_path)
+    replay = load_replay(path, carball_path)
 
-        if replay is None:
-            return (path.name, "failed to load")
+    if replay is None:
+        return "failed to load"
 
-        diagnostics = []
+    diagnostics: list = []
 
-        with TemporaryDirectory(dir=output_dir) as temporary:
-            written = parse_replay(
-                replay,
-                uid,
-                Path(temporary),
-                record.get("team_size"),
-                source_metadata=record.get("provenance", {}).get("metadata"),
-                diagnostics=diagnostics
-            )
-
-            if not written:
-                return (
-                    path.name,
-                    "failed (no structurally valid observation periods)"
-                )
-
-            files = publish_exports(Path(temporary), output_dir)
-
-        write_json(
-            report_path,
-            {
-                "id":                 uid,
-                "status":             "done",
-                "reconstruction":     reconstruction,
-                "decoder_sha256":     decoder_sha256,
-                "period_adjustments": diagnostics,
-                "identity":           {"raw_sha256": checksum},
-                "files":              files
-            }
+    with TemporaryDirectory(dir=output_dir) as temporary:
+        written = parse_replay(
+            replay,
+            uid,
+            Path(temporary),
+            record.get("team_size"),
+            source_metadata=record.get("provenance", {}).get("metadata"),
+            diagnostics=diagnostics
         )
 
-        return (path.name, "done")
+        if not written:
+            return "failed (no structurally valid observation periods)"
 
+        files = publish_exports(Path(temporary), output_dir)
+
+    write_json(
+        report_path,
+        {
+            "id":                 uid,
+            "status":             "done",
+            "reconstruction":     reconstruction,
+            "decoder_sha256":     decoder_sha256,
+            "period_adjustments": diagnostics,
+            "identity":           {"raw_sha256": checksum},
+            "files":              files
+        }
+    )
+
+    return "done"
+
+
+def parse_path(job: tuple) -> tuple[str, str]:
+    record, output_path, *options = job
+    reconstruction = options[0] if options else VERSION
+    carball_path = options[1] if len(options) > 1 else None
+    name = Path(record["raw"]).name
+
+    try:
+        status = _parse_record(
+            record, Path(output_path), reconstruction, carball_path
+        )
+
+        return (name, status)
     except Exception as error:
-        return (path.name, f"failed ({type(error).__name__}: {error})")
+        return (name, f"failed ({type(error).__name__}: {error})")
 
 
 def publish_exports(temporary: Path, output_dir: Path) -> list[dict]:
@@ -531,17 +570,19 @@ def parse(
 
     failures = []
 
-    with Progress() as progress:
+    with (
+        Progress() as progress,
+        ProcessPoolExecutor(max_workers=workers) as executor
+    ):
         task = progress.add_task("Replays", total=len(records))
 
-        with ProcessPoolExecutor(max_workers=workers) as executor:
-            for name, status in executor.map(parse_path, jobs, chunksize=1):
-                if status.startswith("failed"):
-                    failures.append(f"{name}: {status}")
-                    logging.error(failures[-1])
+        for name, status in executor.map(parse_path, jobs, chunksize=1):
+            if status.startswith("failed"):
+                failures.append(f"{name}: {status}")
+                logging.error(failures[-1])
 
-                progress.update(task, description=f"{status}: {name}")
-                progress.advance(task)
+            progress.update(task, description=f"{status}: {name}")
+            progress.advance(task)
 
     if failures:
         raise RuntimeError(f"{len(failures)} replays failed; first: {failures[0]}")

@@ -139,7 +139,7 @@ class Match:
         seed:        int = 0,
         replay_dir:  Path | None = None,
         replay_seed: int | None = None,
-        sample:      bool = False
+        sample:      float = 0.0
     ) -> None:
         torch.manual_seed(seed)
 
@@ -159,7 +159,7 @@ class Match:
         self.requests = queue.SimpleQueue()
         self.replay_resets = None
         self.seed = seed
-        self.sample = sample
+        self.temperature = sample
         self.replay_seed = replay_seed
         self.thread = threading.Thread(target=self.run, daemon=True)
 
@@ -223,19 +223,18 @@ class Match:
 
         return observation
 
+    def _sample_replay_state(self) -> CARLResetState:
+        if self.replay_resets is None:
+            self.replay_resets = ReplayResetSampler(
+                self.config["replay_dir"],
+                self.config["team_size"],
+                seed=self.replay_seed
+            )
+
+        return self.replay_resets.sample(self.env.device)
+
     def reset(self, mode: str) -> torch.Tensor:
-        state = None
-
-        if mode == "replay":
-            if self.replay_resets is None:
-                self.replay_resets = ReplayResetSampler(
-                    self.config["replay_dir"],
-                    self.config["team_size"],
-                    seed=self.replay_seed
-                )
-
-            state = self.replay_resets.sample(self.env.device)
-
+        state = self._sample_replay_state() if mode == "replay" else None
         provider = self.env.reset_state_provider
 
         def replay_state(mask: torch.Tensor) -> CARLResetState:
@@ -247,11 +246,67 @@ class Match:
             return state
 
         try:
-            self.env.reset_state_provider = replay_state if state is not None else None
+            self.env.reset_state_provider = (
+                replay_state if state is not None else None
+            )
 
             return plain_tensor(self.env.reset())
         finally:
             self.env.reset_state_provider = provider
+
+    def _apply_pending_request(
+        self,
+        observation: torch.Tensor,
+        episode:     int,
+        timestep:    float,
+        deadline:    float
+    ) -> tuple[torch.Tensor, int, float, float]:
+        try:
+            mode = self.requests.get_nowait()
+        except queue.Empty:
+            return (observation, episode, timestep, deadline)
+
+        try:
+            observation = (
+                self.reload_checkpoint()
+                if mode == "checkpoint"
+                else self.reset(mode)
+            )
+        except Exception:
+            logging.exception("Could not apply viewer command: %s", mode)
+
+            return (observation, episode, timestep, deadline)
+
+        return (
+            observation,
+            episode + 1,
+            self.config["frameskip"] / 120.0,
+            time.monotonic()
+        )
+
+    def _publish_frame(self, episode: int, actions: torch.Tensor) -> None:
+        ball, cars, pads = snapshot(self.env)
+
+        data = json.dumps(
+            {
+                "episode":         episode,
+                "checkpoint_step": self.checkpoint_step,
+                "ball":            asdict(ball),
+                "cars":            [asdict(car) for car in cars],
+                "pads":            pads,
+                "controls":        control_values(
+                    actions,
+                    self.env.discrete_actions
+                )
+            },
+            allow_nan=False,
+            separators=(",", ":")
+        )
+
+        with self.condition:
+            self.data = data
+            self.revision += 1
+            self.condition.notify_all()
 
     @torch.inference_mode()
     def run(self) -> None:
@@ -262,48 +317,17 @@ class Match:
             episode = 0
 
             while not self.stopped.is_set():
-                try:
-                    mode = self.requests.get_nowait()
-                except queue.Empty:
-                    mode = None
-
-                if mode is not None:
-                    try:
-                        observation = (
-                            self.reload_checkpoint() if mode == "checkpoint"
-                            else self.reset(mode)
-                        )
-                    except Exception:
-                        logging.exception("Could not apply viewer command: %s", mode)
-                    else:
-                        episode += 1
-                        timestep = self.config["frameskip"] / 120.0
-                        deadline = time.monotonic()
-
-                actions = self.agent.get_action(observation, sample=self.sample)
-
-                ball, cars, pads = snapshot(self.env)
-
-                data = json.dumps(
-                    {
-                        "episode":         episode,
-                        "checkpoint_step": self.checkpoint_step,
-                        "ball":            asdict(ball),
-                        "cars":            [asdict(car) for car in cars],
-                        "pads":            pads,
-                        "controls":        control_values(
-                            actions,
-                            self.env.discrete_actions
-                        )
-                    },
-                    allow_nan=False,
-                    separators=(",", ":")
+                observation, episode, timestep, deadline = (
+                    self._apply_pending_request(
+                        observation, episode, timestep, deadline
+                    )
                 )
 
-                with self.condition:
-                    self.data = data
-                    self.revision += 1
-                    self.condition.notify_all()
+                actions = self.agent.get_action(
+                    observation, temperature=self.temperature
+                )
+
+                self._publish_frame(episode, actions)
 
                 observation, _, terminated, truncated, _ = self.env.step(actions)
                 observation = plain_tensor(observation)

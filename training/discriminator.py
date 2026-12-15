@@ -15,6 +15,8 @@ from replays.layout import (
     POSITION_SCALE,
 )
 
+DEFAULT_FORWARD_KL_POOLING = "odds"
+
 
 def mirror_scene_pairs(
     pairs:  torch.Tensor,
@@ -46,16 +48,18 @@ def add_motion_noise(
     pairs:         torch.Tensor,
     n_cars:        int,
     scale:         float,
-    angular_scale: float = 0.0
+    angular_scale: float = 0.0,
+    boost_scale:   float = 0.0
 ) -> torch.Tensor:
-    """Add independent motion noise while preserving padding.
+    """Add independent motion, orientation, and boost noise while preserving padding.
 
     Position, velocity and angular velocity get Gaussian noise of `scale`.
     Car orientations turn by an independent rotation per frame about a
     uniform axis, with a Gaussian angle of `angular_scale` radians.
+    Live, non-demoed car boost gets Gaussian noise of `boost_scale`.
     """
 
-    if not scale and not angular_scale:
+    if not scale and not angular_scale and not boost_scale:
         return pairs
 
     result = pairs.clone()
@@ -87,6 +91,16 @@ def add_motion_noise(
             live,
             rotated.flatten(-2),
             pairs[..., start + 9 : start + 15]
+        )
+
+    for start in cars if boost_scale else ():
+        boost = pairs[..., start + 15 : start + 16]
+        active = live & (pairs[..., start + 17 : start + 18] < 0.5)
+
+        result[..., start + 15 : start + 16] = torch.where(
+            active,
+            boost + torch.randn_like(boost) * boost_scale,
+            boost
         )
 
     return result
@@ -217,7 +231,9 @@ def scene_fields(
     frames: torch.Tensor,
     n_cars: int,
     *,
-    boost: bool = True
+    boost: bool = True,
+    car_angular_velocity: bool = True,
+    linear_velocity: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Canonical absolute fields; absent cars retain only their demo bit."""
     padding = torch.isnan(frames[..., 0])
@@ -238,6 +254,22 @@ def scene_fields(
         ),
         -1
     )
+
+    if not linear_velocity:
+        ball = torch.cat(
+            (ball[..., :3], torch.zeros_like(ball[..., 3:6]), ball[..., 6:]),
+            -1
+        )
+        cars = torch.cat(
+            (cars[..., :3], torch.zeros_like(cars[..., 3:6]), cars[..., 6:]),
+            -1
+        )
+
+    if not car_angular_velocity:
+        cars = torch.cat(
+            (cars[..., :6], torch.zeros_like(cars[..., 6:9]), cars[..., 9:]),
+            -1
+        )
 
     if not boost:
         cars = torch.cat(
@@ -300,7 +332,8 @@ class PairHead(nn.Module):
 
 class SceneFeatures(NamedTuple):
     padding:     torch.Tensor
-    local:       torch.Tensor
+    ego:         torch.Tensor
+    ego_ball:    torch.Tensor
     ball:        torch.Tensor
     global_cars: torch.Tensor
 
@@ -313,6 +346,12 @@ class SceneEncoder(nn.Module):
         self.n_cars = n_cars
         self.round_boost = args.discriminator_round_boost
         self.boost = args.discriminator_boost
+        self.car_angular_velocity = getattr(
+            args, "discriminator_car_angular_velocity", True
+        )
+        self.linear_velocity = getattr(
+            args, "discriminator_linear_velocity", True
+        )
         self.integrate_positions = args.discriminator_integrate_positions
         self.spacing_ticks = 0
 
@@ -337,7 +376,13 @@ class SceneEncoder(nn.Module):
                 self.integration_scale
             )
 
-        padding, ball, cars = scene_fields(frames, self.n_cars, boost=self.boost)
+        padding, ball, cars = scene_fields(
+            frames,
+            self.n_cars,
+            boost=self.boost,
+            car_angular_velocity=self.car_angular_velocity,
+            linear_velocity=self.linear_velocity
+        )
 
         # Ball angular velocity (6:9) is hidden from every downstream
         # feature; ball is the only source and padded frames are already 0.
@@ -371,27 +416,8 @@ class SceneEncoder(nn.Module):
         own_available = available[..., :half]
         own_positions = positions[..., :half, :]
 
-        neighbors = relative_pair(
-            positions[..., None, :, :] - positions[..., :1, None, :],
-            available[..., :1, None] & available[..., None, :]
-        )
-
-        own = torch.cat(
-            (car_features[..., :1, :], ball_relative[..., :1, :]), -1
-        )
-
-        # The ego head gets full own-car state, but only neighbors' relative
-        # positions and demo availability. Never expose their motion or controls.
-        shape = neighbors.shape[:-1]
-
-        local = torch.cat(
-            (
-                own[..., :, None, :].expand(*shape, own.shape[-1]),
-                neighbors,
-                cars[..., None, :, 17:18].expand(*shape, 1)
-            ),
-            -1
-        )
+        ego = car_features[..., 0, :]
+        ego_ball = torch.cat((ego, ball_relative[..., 0, :]), -1)
 
         # A team-centered reference makes global scores independent of which
         # teammate occupies the ego slot. For 1v1 this is the original ego anchor.
@@ -411,12 +437,12 @@ class SceneEncoder(nn.Module):
         )
 
         return SceneFeatures(
-            padding, local, relative_pair(ball, ~padding), global_cars
+            padding, ego, ego_ball, relative_pair(ball, ~padding), global_cars
         )
 
 
 class SceneDiscriminator(nn.Module):
-    """Ego or global information, pooled across equivalent neighboring cars."""
+    """Scoped scene summary, pooled across equivalent cars."""
 
     def __init__(self, args: Namespace, n_cars: int, scope: str) -> None:
         super().__init__()
@@ -432,36 +458,47 @@ class SceneDiscriminator(nn.Module):
                 args.discriminator_layers
             )
 
-        if scope == "global":
+        if scope == "ego":
+            self.car_encoder = encoder(CAR_SIZE)
+            head_size = width
+        elif scope == "ego-ball":
+            self.ball_encoder = encoder(BALL_SIZE)
+            self.car_encoder = encoder(CAR_SIZE + 3)
+            head_size = 2 * width
+        elif scope in ("ego-ball-teammates", "global"):
             self.ball_encoder = encoder(BALL_SIZE)
             self.car_encoder = encoder(CAR_SIZE + 7)
             head_size = 3 * width
         else:
-            self.encoder = encoder(CAR_SIZE + 7)
-
-            self.allies = [
-                (0, other) for other in range(1, self.team_size)
-            ]
-
-            self.opponents = [
-                (0, other) for other in range(self.team_size, n_cars)
-            ]
-
-            head_size = width * (1 + bool(self.allies))
+            raise ValueError(f"Unknown discriminator scope {scope!r}.")
 
         self.head = PairHead(head_size, args)
 
-    def context(
-        self,
-        local: torch.Tensor,
-        pairs: list[tuple[int, int]]
-    ) -> torch.Tensor:
-        own, other = zip(*pairs)
-
-        return self.encoder(local[..., list(own), list(other), :]).mean(-2)
-
     def forward(self, features: SceneFeatures) -> torch.Tensor:
-        if self.scope == "global":
+        if self.scope == "ego":
+            encoded = self.car_encoder(features.ego)
+        elif self.scope == "ego-ball":
+            encoded = torch.cat(
+                (
+                    self.ball_encoder(features.ball),
+                    self.car_encoder(features.ego_ball)
+                ),
+                -1
+            )
+        elif self.scope == "ego-ball-teammates":
+            cars = self.car_encoder(
+                features.global_cars[..., :self.team_size, :]
+            )
+
+            encoded = torch.cat(
+                (
+                    self.ball_encoder(features.ball),
+                    cars[..., 0, :],
+                    cars[..., 1:, :].mean(-2)
+                ),
+                -1
+            )
+        else:
             cars = self.car_encoder(features.global_cars)
 
             encoded = torch.cat(
@@ -472,13 +509,6 @@ class SceneDiscriminator(nn.Module):
                 ),
                 -1
             )
-        else:
-            contexts = [self.context(features.local, self.opponents)]
-
-            if self.allies:
-                contexts.insert(0, self.context(features.local, self.allies))
-
-            encoded = torch.cat(contexts, -1)
 
         return self.head(encoded, features.padding)
 
@@ -488,14 +518,27 @@ class Discriminator(nn.Module):
     def __init__(self, args: Namespace, n_cars: int) -> None:
         super().__init__()
 
-        self.names = ("ego", "global")
+        layout = getattr(args, "discriminator_heads", "nested")
 
-        self.features_window = args.discriminator_window_length
+        if layout == "global":
+            scopes = ("global",)
+        elif layout in ("nested", "nested-no-ego"):
+            base = (
+                ("ego-ball", "ego-ball-teammates", "global")
+                if n_cars > 2
+                else ("ego-ball", "global")
+            )
+            scopes = ("ego", *base) if layout == "nested" else base
+        else:
+            raise ValueError(f"Unknown discriminator head layout {layout!r}.")
+
+        self.names = scopes
+        self.window_length = args.discriminator_window_length
         self.frame_width = args.discriminator_embedding_size + 1
         self.features = SceneEncoder(args, n_cars)
 
         self.heads = nn.ModuleList(
-            [SceneDiscriminator(args, n_cars, scope) for scope in self.names]
+            [SceneDiscriminator(args, n_cars, scope) for scope in scopes]
         )
 
     def forward(self, pairs: torch.Tensor) -> torch.Tensor:
@@ -552,14 +595,13 @@ def adapt_window_state(
     (`discriminator_embedding_size` features plus an availability bit).
     Every other parameter is copied unchanged. In that layer the first block
     stays on the first frame, the absolute anchor that later frames are relative
-    to, and the remaining old blocks map onto the most recent frames. Frames with
-    no old counterpart start at zero, so the new model initially scores windows
-    from the same blocks the old one used. Returns the state and the names of
-    reshaped parameters, whose optimizer moments must restart.
+    to, and the remaining blocks map onto the most recent frames. Returns the
+    state and the names of reshaped parameters, whose optimizer moments must
+    restart.
     """
 
     expected = module.state_dict()
-    new_window = module.features_window
+    new_window = module.window_length
     frame = module.frame_width
     state, reshaped = {}, set()
 
@@ -632,21 +674,90 @@ def polyak_update(target: nn.Module, online: nn.Module, tau: float) -> None:
     )
 
 
+def _soften_downside(values: torch.Tensor, scale: float) -> torch.Tensor:
+    if scale == 1.0:
+        return values
+
+    return torch.where(values < 0.0, values * scale, values)
+
+
+def forward_kl_rewards(
+    logits:         torch.Tensor,
+    ratio_cap:      float,
+    pooling:        str,
+    downside_scale: float = 1.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return one reward per window and a flag for each ratio subject to the cap."""
+    logits = logits.float()
+
+    if pooling == "logit":
+        log_odds = logits.mean(-1, keepdim=True)
+    elif pooling == "probability":
+        # Odds of the mean probability = sum(p) / sum(1-p). Work in log
+        # space so that even highly confident heads retain their complement.
+        expert = torch.logsumexp(F.logsigmoid(logits), -1, keepdim=True)
+        policy = torch.logsumexp(F.logsigmoid(-logits), -1, keepdim=True)
+        log_odds = expert - policy
+    elif pooling == "odds":
+        log_odds = logits
+    else:
+        raise ValueError(f"Unknown forward-KL pooling {pooling!r}")
+
+    log_cap = math.log(ratio_cap)
+    odds = log_odds.clamp_max(log_cap).exp().clamp_max(ratio_cap)
+    reward = _soften_downside(odds - 1.0, downside_scale)
+
+    return reward.mean(-1), log_odds > log_cap
+
+
+def hellinger_rewards(
+    logits:         torch.Tensor,
+    ratio_cap:      float,
+    downside_scale: float = 1.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Squared-Hellinger reward 2 * (sqrt(r) - 1) per head, with ratio safety cap."""
+    logits = logits.float()
+    log_cap = math.log(ratio_cap)
+    root_cap = math.sqrt(ratio_cap)
+    root_odds = (0.5 * logits.clamp_max(log_cap)).exp().clamp_max(root_cap)
+    reward = _soften_downside(2.0 * (root_odds - 1.0), downside_scale)
+
+    return reward.mean(-1), logits > log_cap
+
+
 def discriminator_rewards(
-    logits:                          torch.Tensor,
-    amp:                             bool = False,
-    discriminator_log_reward:        bool = False,
-    discriminator_forward_kl_reward: bool = False,
-    discriminator_ratio_cap:         float = 10.0
+    logits:                           torch.Tensor,
+    amp:                              bool = False,
+    discriminator_log_reward:         bool = False,
+    discriminator_logit_reward:       bool = False,
+    discriminator_forward_kl_reward:  bool = False,
+    discriminator_hellinger_reward:   bool = False,
+    discriminator_ratio_cap:          float = 10.0,
+    discriminator_forward_kl_pooling: str = DEFAULT_FORWARD_KL_POOLING,
+    discriminator_downside_scale:     float = 1.0
 ) -> torch.Tensor:
     # Expert labels are one/+1, generated labels are zero/-1.
     logits = logits.float()
 
     if discriminator_forward_kl_reward:
-        cap = math.log(discriminator_ratio_cap)
-        odds = logits.clamp(max=cap).exp()
+        rewards, _ = forward_kl_rewards(
+            logits,
+            discriminator_ratio_cap,
+            discriminator_forward_kl_pooling,
+            discriminator_downside_scale
+        )
 
-        return odds.clamp_max(discriminator_ratio_cap).mean(-1) - 1.0
+        return rewards
+
+    if discriminator_hellinger_reward:
+        rewards, _ = hellinger_rewards(
+            logits, discriminator_ratio_cap, discriminator_downside_scale
+        )
+
+        return rewards
+
+    if discriminator_logit_reward:
+        return _soften_downside(logits, discriminator_downside_scale).mean(-1)
 
     if discriminator_log_reward:
         return F.logsigmoid(logits).mean(-1)
@@ -665,9 +776,45 @@ def args_rewards(logits: torch.Tensor, args: Namespace) -> torch.Tensor:
         logits,
         amp=args.discriminator_amp_reward,
         discriminator_log_reward=args.discriminator_log_reward,
+        discriminator_logit_reward=args.discriminator_logit_reward,
         discriminator_forward_kl_reward=args.discriminator_forward_kl_reward,
-        discriminator_ratio_cap=args.discriminator_ratio_cap
+        discriminator_hellinger_reward=getattr(
+            args, "discriminator_hellinger_reward", False
+        ),
+        discriminator_ratio_cap=args.discriminator_ratio_cap,
+        discriminator_forward_kl_pooling=getattr(
+            args, "discriminator_forward_kl_pooling", DEFAULT_FORWARD_KL_POOLING
+        ),
+        discriminator_downside_scale=getattr(
+            args, "discriminator_downside_scale", 1.0
+        )
     )
+
+
+def score_discriminator_logits(
+    logits: torch.Tensor,
+    args:   Namespace
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Convert head logits to per-window rewards and optional ratio-cap flags."""
+    downside_scale = getattr(args, "discriminator_downside_scale", 1.0)
+
+    if args.discriminator_forward_kl_reward:
+        pooling = getattr(
+            args,
+            "discriminator_forward_kl_pooling",
+            DEFAULT_FORWARD_KL_POOLING
+        )
+
+        return forward_kl_rewards(
+            logits, args.discriminator_ratio_cap, pooling, downside_scale
+        )
+
+    if getattr(args, "discriminator_hellinger_reward", False):
+        return hellinger_rewards(
+            logits, args.discriminator_ratio_cap, downside_scale
+        )
+
+    return args_rewards(logits, args), None
 
 
 def args_motion_noise(pairs: torch.Tensor, args: Namespace) -> torch.Tensor:
@@ -675,5 +822,6 @@ def args_motion_noise(pairs: torch.Tensor, args: Namespace) -> torch.Tensor:
         pairs,
         args.team_size * 2,
         args.discriminator_motion_noise_scale,
-        args.discriminator_angular_noise_scale
+        args.discriminator_angular_noise_scale,
+        getattr(args, "discriminator_boost_noise_scale", 0.0)
     )

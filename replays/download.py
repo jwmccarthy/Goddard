@@ -88,6 +88,17 @@ def discover(
     return entries
 
 
+def _download_one(
+    client: CachedClient,
+    uid:    str,
+    raw:    Path
+) -> str | None:
+    try:
+        return None if client.download_replay(uid, raw) else "not_found"
+    except Exception as error:
+        return str(error)
+
+
 def fetch_pending(
     client:  CachedClient,
     pending: list[str],
@@ -97,18 +108,15 @@ def fetch_pending(
 ) -> None:
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(client.download_replay, uid, raw): uid
+            executor.submit(_download_one, client, uid, raw): uid
             for uid in pending
         }
 
         for future in as_completed(futures):
-            uid = futures[future]
+            error = future.result()
 
-            try:
-                if not future.result():
-                    errors[uid] = "not_found"
-            except Exception as error:
-                errors[uid] = str(error)
+            if error is not None:
+                errors[futures[future]] = error
 
 
 def update_record(
@@ -155,6 +163,33 @@ def match_key(item: dict[str, Any]) -> str | None:
     return None
 
 
+def _merge_entry(
+    selected: dict[str, tuple[dict[str, Any], dict[str, Any]]],
+    matches:  dict[str, str],
+    root:     dict[str, Any],
+    uid:      str,
+    item:     dict[str, Any]
+) -> None:
+    key = match_key(item)
+    owner = matches.setdefault(key, uid) if key else uid
+
+    if owner != uid:
+        logging.info("%s duplicates match of %s.", uid, owner)
+
+        return
+
+    if uid not in selected:
+        selected[uid] = (root, item)
+
+        return
+
+    existing = selected[uid][1]["occurrences"]
+    existing.extend(
+        occurrence for occurrence in item["occurrences"]
+        if occurrence not in existing
+    )
+
+
 def collect(
     client:  CachedClient,
     config:  dict[str, Any],
@@ -176,21 +211,7 @@ def collect(
         logging.info("%s: %s discovered.", root["group_id"], len(entries))
 
         for uid, item in entries.items():
-            key = match_key(item)
-            owner = matches.setdefault(key, uid) if key else uid
-
-            if owner != uid:
-                logging.info("%s duplicates match of %s.", uid, owner)
-
-                continue
-
-            if uid in selected:
-                selected[uid][1]["occurrences"].extend(
-                    occurrence for occurrence in item["occurrences"]
-                    if occurrence not in selected[uid][1]["occurrences"]
-                )
-            else:
-                selected[uid] = (root, item)
+            _merge_entry(selected, matches, root, uid, item)
 
     return selected
 

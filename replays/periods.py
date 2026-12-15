@@ -3,6 +3,11 @@
 from copy import copy
 
 
+def _record(diagnostics: list | None, entry: dict) -> None:
+    if diagnostics is not None:
+        diagnostics.append(entry)
+
+
 def source_teams(metadata: dict | None) -> dict[tuple, bool]:
     """Map (platform, id) to is_orange from source replay metadata."""
     teams = {}
@@ -41,12 +46,11 @@ def period_end(replay, period: dict, index: int, diagnostics: list | None) -> in
 
     end = period["end_frame"] = int(sleeping[0])
 
-    if diagnostics is not None:
-        diagnostics.append({
-            "period":    index,
-            "action":    "trimmed_sleeping_tail",
-            "end_frame": end
-        })
+    _record(diagnostics, {
+        "period":    index,
+        "action":    "trimmed_sleeping_tail",
+        "end_frame": end
+    })
 
     return end
 
@@ -71,14 +75,12 @@ def period_roster(
 
         if player.get("is_orange") is None and key in teams:
             player["is_orange"] = teams[key]
-
-            if diagnostics is not None:
-                diagnostics.append({
-                    "period":    index,
-                    "action":    "team_from_source",
-                    "player":    uid,
-                    "is_orange": teams[key]
-                })
+            _record(diagnostics, {
+                "period":    index,
+                "action":    "team_from_source",
+                "player":    uid,
+                "is_orange": teams[key]
+            })
 
         roster.append(player)
 
@@ -122,14 +124,13 @@ def period_replays(replay, team_size=None, metadata=None, diagnostics=None):
         size = expected_size if expected_size is not None else len(roster) // 2
 
         if not roster or not balanced(roster, size):
-            if diagnostics is not None:
-                diagnostics.append({
-                    "period":      index,
-                    "action":      "omitted_roster_change",
-                    "start_frame": start,
-                    "end_frame":   end,
-                    "players":     [p["unique_id"] for p in roster]
-                })
+            _record(diagnostics, {
+                "period":      index,
+                "action":      "omitted_roster_change",
+                "start_frame": start,
+                "end_frame":   end,
+                "players":     [p["unique_id"] for p in roster]
+            })
 
             yield index, None
 

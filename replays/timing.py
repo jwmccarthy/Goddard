@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from enum import IntFlag
 
 import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation
 
 from replays.layout import TICK_RATE
@@ -46,6 +48,19 @@ class TimingFit:
 
 def magnitude(values: np.ndarray) -> np.ndarray:
     return np.linalg.norm(values, axis=-1)
+
+
+def car_gravity(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
+    """Return gravity for clearly airborne car intervals, zero near surfaces."""
+
+    airborne = (
+        (np.minimum(p0[:, 2], p1[:, 2]) > 45.0)
+        & (np.maximum(p0[:, 2], p1[:, 2]) < 1950.0)
+        & (np.maximum(np.abs(p0[:, 0]), np.abs(p1[:, 0])) < 3950.0)
+        & (np.maximum(np.abs(p0[:, 1]), np.abs(p1[:, 1])) < 4950.0)
+    )
+
+    return np.where(airborne[:, None], GRAVITY, 0.0)
 
 
 def run_bounds(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -146,7 +161,7 @@ def estimate_timing(
     residual -= delta[:, None] / (2 * TICK_RATE)
     smooth_error = magnitude(residual)
 
-    gravity = GRAVITY if ball else np.zeros(3)
+    gravity = GRAVITY if ball else car_gravity(p0, p1)[:, None, :]
 
     _, _, impulse_error = impulse_motion(
         p0[:, None],
@@ -253,3 +268,200 @@ def anchored_clock(
         clock[start:stop + 1] = candidate
 
     return clock
+
+
+def shared_frame_clock(
+    ticks:        np.ndarray,
+    tracks:       list[tuple[np.ndarray, TimingFit, bool]],
+    *,
+    prior_weight: float = 1e-2
+) -> np.ndarray:
+    """Estimate one shared period reference clock across all entities' fits."""
+
+    count = len(ticks)
+
+    if count < 2:
+        return ticks.copy()
+
+    rows: list[np.ndarray] = [np.arange(count, dtype=np.int64)]
+    cols: list[np.ndarray] = [np.arange(count, dtype=np.int64)]
+    vals: list[np.ndarray] = [np.full(count, prior_weight, dtype=np.float64)]
+    rhs = ticks.astype(np.float64) * prior_weight
+
+    for track_ticks, fit, is_ball in tracks:
+        if len(track_ticks) < 2 or not fit.accepted.any():
+            continue
+
+        indices = np.searchsorted(ticks, track_ticks).clip(0, count - 1)
+        previous = (indices - 1).clip(0)
+        closer = (
+            np.abs(ticks[previous] - track_ticks)
+            < np.abs(ticks[indices] - track_ticks)
+        )
+        indices = np.where(closer, previous, indices)
+        matched = np.abs(ticks[indices] - track_ticks) < 1e-3
+
+        imp = (fit.status & Status.IMPULSE) != 0
+        valid = fit.accepted & matched[:-1] & matched[1:]
+        i = indices[:-1][valid]
+        j = indices[1:][valid]
+        keep = j > i
+
+        if not keep.any():
+            continue
+
+        i, j = i[keep], j[keep]
+        dt = fit.ticks[valid][keep].astype(np.float64)
+        imp_v = imp[valid][keep]
+        base_w = 4.0 if is_ball else 3.0
+        w = np.where(imp_v, 1.0, base_w)
+
+        rows.extend((i, j, i, j))
+        cols.extend((i, j, j, i))
+        vals.extend((w, w, -w, -w))
+        np.add.at(rhs, i, -w * dt)
+        np.add.at(rhs, j, w * dt)
+
+    matrix = coo_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(count, count),
+        dtype=np.float64
+    ).tocsc()
+
+    clock = spsolve(matrix, rhs)
+    clock -= np.median(clock - ticks)
+
+    return clock
+
+
+def _rescue_shared_intervals(
+    good:       np.ndarray,
+    dt_fit:     np.ndarray,
+    status:     np.ndarray,
+    confidence: np.ndarray,
+    reference:  np.ndarray,
+    boundary:   np.ndarray,
+    available:  np.ndarray,
+    position:   np.ndarray,
+    velocity:   np.ndarray
+) -> None:
+    rescuable = (
+        ~good
+        & ~boundary
+        & available[:-1]
+        & available[1:]
+        & ((status & int(Status.LOW_MOTION | Status.AMBIGUOUS)) != 0)
+    )
+
+    if not rescuable.any():
+        return
+
+    idx = np.flatnonzero(rescuable)
+    dt_shared = np.rint(reference[idx + 1] - reference[idx]).clip(1.0, 24.0)
+    duration = dt_shared / TICK_RATE
+
+    p0, p1 = position[idx], position[idx + 1]
+    v0, v1 = velocity[idx], velocity[idx + 1]
+    acceleration = (v1 - v0) / duration[:, None]
+
+    predicted = (
+        p0
+        + v0 * duration[:, None]
+        + 0.5
+        * acceleration
+        * (duration * (duration + 1.0 / TICK_RATE))[:, None]
+    )
+
+    ok = magnitude(p1 - predicted) < 2.0
+    rescued = idx[ok]
+
+    if not len(rescued):
+        return
+
+    good[rescued] = True
+    dt_fit[rescued] = dt_shared[ok]
+    status[rescued] |= int(Status.ESTIMATED | Status.JOINT_TIMING)
+    confidence[rescued] = np.maximum(confidence[rescued], 0.85)
+
+
+def _try_align_span(
+    clock:         np.ndarray,
+    status:        np.ndarray,
+    ticks:         np.ndarray,
+    reference:     np.ndarray,
+    dt_fit:        np.ndarray,
+    start:         int,
+    stop:          int,
+    maximum_shift: float
+) -> bool:
+    candidate = np.r_[0.0, np.cumsum(dt_fit[start:stop])]
+    candidate += np.median(reference[start : stop + 1] - candidate)
+
+    if np.max(np.abs(candidate - ticks[start : stop + 1])) > maximum_shift:
+        return False
+
+    clock[start : stop + 1] = candidate
+    status[start:stop] |= int(Status.JOINT_TIMING)
+
+    return True
+
+
+def joint_track_clock(
+    ticks:         np.ndarray,
+    fit:           TimingFit,
+    reference:     np.ndarray,
+    boundary:      np.ndarray,
+    available:     np.ndarray,
+    position:      np.ndarray,
+    velocity:      np.ndarray,
+    *,
+    maximum_shift: float = 6.0,
+    subchunk:      int = 25
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Align exact integer-duration runs to the shared period clock without tapering.
+
+    Also rescues `LOW_MOTION` and `AMBIGUOUS` intervals whose shared-clock
+    integer duration achieves a `< 2 uu` quadratic position fit.
+    """
+    count = len(ticks)
+    cleared = np.uint16(
+        ~int(Status.CONTACT_LOCK | Status.CLOCK_REJECTED) & 0xFFFF
+    )
+    status = (fit.status & cleared).astype(np.uint16, copy=True)
+    confidence = fit.confidence.copy()
+
+    if count < 2:
+        return (ticks.copy(), status, confidence)
+
+    good = fit.accepted.copy()
+    dt_fit = fit.ticks.copy()
+
+    _rescue_shared_intervals(
+        good, dt_fit, status, confidence,
+        reference, boundary, available, position, velocity
+    )
+
+    clock = reference.copy()
+
+    for start, stop in zip(*run_bounds(good)):
+        if _try_align_span(
+            clock, status, ticks, reference, dt_fit, start, stop, maximum_shift
+        ):
+            continue
+
+        for sub_start in range(start, stop, subchunk):
+            sub_stop = min(sub_start + subchunk, stop)
+
+            if not _try_align_span(
+                clock, status, ticks, reference, dt_fit,
+                sub_start, sub_stop, maximum_shift
+            ):
+                status[sub_start:sub_stop] |= int(Status.CLOCK_REJECTED)
+
+    for index in range(count - 1):
+        if clock[index + 1] <= clock[index] + 1e-4:
+            clock[index + 1] = clock[index] + max(
+                1.0, float(ticks[index + 1] - ticks[index])
+            )
+
+    return (clock, status, confidence)

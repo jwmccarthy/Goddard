@@ -3,7 +3,7 @@ from __future__ import annotations
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -244,13 +244,21 @@ class CompiledPPOUpdate:
             loss_function
         )
 
+        autotune = args.compile_autotune
+
         self.loss = torch.compile(
             gathered_ppo_loss,
             fullgraph=True,
-            mode=compilation_mode(cuda_graphs=args.cuda_graphs)
+            mode=compilation_mode(
+                cuda_graphs=args.cuda_graphs,
+                autotune=autotune
+            )
         )
 
-        mutation_mode = compilation_mode(cuda_graphs=False)
+        mutation_mode = compilation_mode(
+            cuda_graphs=False,
+            autotune=autotune
+        )
 
         self.check = torch.compile(
             ppo_gradient_check,
@@ -416,6 +424,65 @@ def prepare_ppo_functions(
     )
 
 
+def _resolve_fast_ppo(
+    agent:         nn.Module,
+    optimizer:     torch.optim.Optimizer,
+    loss_function: LossFunction,
+    args:          Namespace
+) -> Any:
+    fast = getattr(optimizer, "_goddard_fast_ppo", None)
+
+    if fast is not None:
+        return fast
+
+    from training.ppo_fast import FastPPOUpdateEngine, supports_fast_ppo
+
+    if supports_fast_ppo(agent, optimizer, loss_function, args):
+        fast = FastPPOUpdateEngine(agent, optimizer, args)
+    else:
+        fast = False
+
+    optimizer._goddard_fast_ppo = fast
+
+    return fast
+
+
+def _run_ppo_minibatch(
+    agent:       nn.Module,
+    optimizer:   torch.optim.Optimizer,
+    functions:   PPOUpdateFunctions,
+    guard:       PPOUpdateGuard,
+    batch_state: PPOBatch,
+    batch:       torch.Tensor,
+    device:      torch.device,
+    args:        Namespace
+) -> None:
+    torch.compiler.cudagraph_mark_step_begin()
+    optimizer.zero_grad(set_to_none=True)
+
+    with autocast(device, args.bf16):
+        loss, metrics = functions.loss(
+            functions.loss_function,
+            agent,
+            batch,
+            batch_state.tensors,
+            batch_state.loss_arguments
+        )
+
+    loss.backward()
+
+    check = functions.gradient_check(
+        agent,
+        loss,
+        args.max_gradient_norm,
+        batch_state.critic_max_norm,
+        guard.found_inf
+    )
+
+    guard.step(check, functions.optimizer_step)
+    functions.record_metrics(batch_state.metrics_sum, metrics)
+
+
 def update_ppo(
     agent:         nn.Module,
     optimizer:     torch.optim.Optimizer,
@@ -425,6 +492,11 @@ def update_ppo(
     step:          int = 0
 ) -> dict[str, float]:
     batch_state = prepare_ppo_batch(rollout, args, step)
+    fast = _resolve_fast_ppo(agent, optimizer, loss_function, args)
+
+    if fast:
+        return fast.update(batch_state)
+
     functions = prepare_ppo_functions(optimizer, loss_function, args)
     guard = PPOUpdateGuard(optimizer)
 
@@ -444,32 +516,9 @@ def update_ppo(
         indices = torch.randperm(len(observations), device=device)
 
         for batch in indices.split(args.minibatch_size):
-            torch.compiler.cudagraph_mark_step_begin()
-            optimizer.zero_grad(set_to_none=True)
-
-            with autocast(device, args.bf16):
-                loss, metrics = functions.loss(
-                    functions.loss_function,
-                    agent,
-                    batch,
-                    batch_state.tensors,
-                    batch_state.loss_arguments
-                )
-
-            loss.backward()
-
-            check = functions.gradient_check(
-                agent,
-                loss,
-                args.max_gradient_norm,
-                batch_state.critic_max_norm,
-                guard.found_inf
+            _run_ppo_minibatch(
+                agent, optimizer, functions, guard, batch_state, batch, device, args
             )
-
-            guard.step(check, functions.optimizer_step)
-
-            functions.record_metrics(batch_state.metrics_sum, metrics)
-
             updates += 1
 
     guard.finish()

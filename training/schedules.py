@@ -36,8 +36,37 @@ def schedule_learning_rate(
     args:      Namespace,
     step:      int
 ) -> None:
-    fraction = min(step / args.timesteps, 1.0)
+    fraction = min(max(step / args.timesteps, 0.0), 1.0)
 
     optimizer.param_groups[0]["lr"] = args.learning_rate + fraction * (
         args.learning_rate_end - args.learning_rate
     )
+
+
+def scheduled_discriminator_learning_rate(
+    args: Namespace,
+    step: int
+) -> float:
+    start = args.discriminator_learning_rate
+    end = getattr(args, "discriminator_learning_rate_end", None)
+
+    if end is None:
+        if args.learning_rate > 0:
+            end = start * (args.learning_rate_end / args.learning_rate)
+        else:
+            end = start
+
+    fraction = min(max(step / args.timesteps, 0.0), 1.0)
+
+    return start + fraction * (end - start)
+
+
+def schedule_discriminator_learning_rate(
+    optimizer: torch.optim.Optimizer,
+    args:      Namespace,
+    step:      int
+) -> float:
+    rate = scheduled_discriminator_learning_rate(args, step)
+    optimizer.param_groups[0]["lr"] = rate
+
+    return rate
