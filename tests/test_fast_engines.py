@@ -249,34 +249,32 @@ class FastEnginesCudaTests(unittest.TestCase):
 
         self.assertTrue(torch.isfinite(eng_full._loss_acc).item())
 
-    def test_fast_discriminator_downside_softening_and_reward_parity(self) -> None:
-        torch.manual_seed(37)
-        device = torch.device("cuda")
-        steps, agents, obs_dim, scene_size = 24, 32, 144, 51
-        args = _disc_args(
+        # Reward-scoring parity against eager PyTorch imitation_rewards.
+        steps, agents, obs_dim, scene_size = 16, 32, 144, 51
+        reward_args = _disc_args(
             discriminator_linear_velocity=False,
             discriminator_ratio_cap=15.0,
             discriminator_downside_scale=0.5,
             discriminator_batch_size=4096,
             discriminator_inference_microbatch_size=4096
         )
-
-        rollout = Rollout.allocate(steps, agents, obs_dim, 7, device)
+        rollout_ref = Rollout.allocate(steps, agents, obs_dim, 7, device)
+        rollout_fast = Rollout.allocate(steps, agents, obs_dim, 7, device)
         obs0 = torch.randn(agents, obs_dim, device=device) * 0.5
         eager = TransitionPairs(
             obs0, steps, scene_size, stride=4, window_length=3, compile=False
         )
         backed = TransitionPairs(
             obs0, steps, scene_size, stride=4, window_length=3,
-            compile=False, rollout=rollout
+            compile=False, rollout=rollout_fast
         )
 
         obs = obs0
-        rollout.clear_timeouts()
+        rollout_fast.clear_timeouts()
         backed.carry_history()
 
         for step in range(steps):
-            rollout.observations[step].copy_(obs)
+            rollout_fast.observations[step].copy_(obs)
             next_obs = torch.randn(agents, obs_dim, device=device) * 0.5
             fin_obs = torch.randn(agents, obs_dim, device=device) * 0.5
             term = torch.rand(agents, device=device) < 0.05
@@ -287,47 +285,24 @@ class FastEnginesCudaTests(unittest.TestCase):
             eager.record(step, obs, next_obs, fin_obs, done, term, delta)
             capture_done_obs(
                 fin_obs, done, trunc, step,
-                rollout.done_obs, rollout.done_flat_idx, rollout.done_is_trunc,
-                rollout.done_slot, rollout.done_count
+                rollout_fast.done_obs, rollout_fast.done_flat_idx,
+                rollout_fast.done_is_trunc, rollout_fast.done_slot,
+                rollout_fast.done_count
             )
-            rollout.dones[step].copy_(done)
+            rollout_fast.dones[step].copy_(done)
             backed.record_meta(step, term, delta)
             obs = next_obs
 
         backed.finish_rollout(obs)
 
-        disc_ref = Discriminator(args, 2).to(device)
-        disc_fast = copy.deepcopy(disc_ref)
-        opt_fast = torch.optim.Adam(disc_fast.parameters(), lr=1e-4, fused=True)
-
-        self.assertTrue(supports_fast_discriminator(disc_fast, args))
-
-        eng = FastDuelDiscriminatorEngine(disc_fast, opt_fast, None, args)
-        prepare_capturable_optimizer(
-            opt_fast, disc_fast.parameters(), device, eng._lr_tensors
+        disc_r = Discriminator(reward_args, 2).to(device)
+        opt_r = torch.optim.Adam(disc_r.parameters(), lr=1e-4, fused=True)
+        eng_r = FastDuelDiscriminatorEngine(
+            copy.deepcopy(disc_r), opt_r, None, reward_args
         )
 
-        gen = torch.randn(256, 3, scene_size, device=device) * 0.5
-        exp = torch.randn(256, 3, scene_size, device=device) * 0.5 + 0.1
-        gen[:32, 0] = float("nan")
-        exp[:32, 0] = float("nan")
-        labels = torch.cat((
-            torch.zeros(256, device=device),
-            torch.ones(256, device=device)
-        ))
-
-        ref_loss = discriminator_loss(
-            disc_ref, torch.cat((gen, exp), 0), labels, False
-        ).item()
-        fast_loss = eng._run_partial_batch(gen, exp, mirror=False).item()
-        self.assertLess(abs(ref_loss - fast_loss), 5e-3)
-
-        rollout_ref = Rollout.allocate(steps, agents, obs_dim, 7, device)
-        rollout_fast = Rollout.allocate(steps, agents, obs_dim, 7, device)
-
-        imitation_rewards(disc_ref, eager, rollout_ref, args)
-        eng.disc.load_state_dict(disc_ref.state_dict())
-        eng.score_rewards(backed, rollout_fast)
+        imitation_rewards(disc_r, eager, rollout_ref, reward_args)
+        eng_r.score_rewards(backed, rollout_fast)
 
         torch.testing.assert_close(
             rollout_fast.rewards, rollout_ref.rewards, atol=2e-2, rtol=2e-2

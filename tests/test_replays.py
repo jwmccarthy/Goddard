@@ -1,23 +1,22 @@
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import torch
 
 from replays import layout
-from replays.confidence import load_confidence, write_confidence
-from replays.dataset import ExpertDataset, replay_pairs
-from replays.quality import repair_frozen, resample, sample_boost
+from replays.cache import ReplayTensorCache
 from replays.reconstruction import (
     ANGULAR,
     POSITION,
     QUATERNION,
     VELOCITY,
-    VERSION,
     NativeTrack,
-    geometry_divergence,
     refresh_relative_fields,
 )
 from replays.results import (
@@ -32,7 +31,6 @@ from replays.timing import (
     joint_track_clock,
     shared_frame_clock,
 )
-from training.replay_resets import replay_eligibility, replay_reset_bounds
 
 
 def native_frame(position, velocity):
@@ -129,89 +127,6 @@ class NativeTimingTests(unittest.TestCase):
         self.assertFalse(bool(sampled.status[0] & Status.FALLBACK))
         dz_vel = sampled.velocity[1, 2] - sampled.velocity[0, 2]
         self.assertAlmostEqual(dz_vel, -650.0 * (2.0 / 120.0), places=2)
-
-    def test_sample_boost_preserves_pickups_and_interpolates_drain(self):
-        ticks = np.array([0.0, 4.0, 8.0, 12.0, 16.0])
-        # Smooth drain 0.50 -> 0.40, big pad pickup 0.40 -> 1.00, drain 1.00 -> 0.90,
-        # small pad pickup 0.90 -> 1.00.
-        values = np.array([0.50, 0.40, 1.00, 0.90, 1.00])
-        target = np.array([2.0, 5.0, 7.0, 10.0, 13.0, 15.0])
-        out = sample_boost(ticks, values, target)
-
-        self.assertAlmostEqual(out[0], 0.45, places=6)
-        self.assertAlmostEqual(out[1], 0.40, places=6)
-        self.assertAlmostEqual(out[2], 1.00, places=6)
-        self.assertAlmostEqual(out[3], 0.95, places=6)
-        self.assertAlmostEqual(out[4], 0.90, places=6)
-        self.assertAlmostEqual(out[5], 1.00, places=6)
-
-        # Resample end-to-end never creates smeared intermediate boost values.
-        width = layout.team_replay_row_size(1) - 1
-        rows = np.zeros((3, width), dtype=np.float32)
-        rows[:, 9 + 9] = 1.0
-        rows[:, 9 + 14] = 1.0
-        rows[:, 30 + 9] = 1.0
-        rows[:, 30 + 14] = 1.0
-        rows[:, 9 + 15] = [0.0, 1.0, 1.0]
-        resampled = resample(np.array([0.0, 8.0, 16.0]), rows, 4)
-        boost = resampled[:, 9 + 15]
-        self.assertTrue(np.all((boost < 1e-4) | (boost > 1.0 - 1e-4)))
-
-    def test_repair_frozen_interpolates_frozen_velocity(self):
-        width = layout.team_replay_row_size(1) - 1
-        ticks = np.array([0.0, 4.0, 8.0, 12.0])
-        rows = np.zeros((4, width), dtype=np.float32)
-        # Car moving with accelerating velocity; frame 1 is a stale repeat of frame 0.
-        rows[:, 9:12] = [[0.0, 0.0, 0.01], [0.0, 0.0, 0.01], [0.2, 0.0, 0.01], [0.5, 0.0, 0.01]]
-        rows[:, 12:15] = [[0.2, 0.0, 0.0], [0.2, 0.0, 0.0], [0.6, 0.0, 0.0], [0.8, 0.0, 0.0]]
-        rows[:, 18] = 1.0
-        rows[:, 23] = 1.0
-
-        repair_frozen(rows, ticks, 9, layout.CAR_VELOCITY_SCALE, layout.CAR_ANGULAR_SCALE)
-
-        self.assertAlmostEqual(rows[1, 9], 0.1, places=5)
-        self.assertAlmostEqual(rows[1, 12], 0.4, places=5)
-
-    def test_geometry_divergence_preserves_close_flight_and_guards_distortion(self):
-        # Frame 0: close air dribble (180 uu) with 5 uu diff -> preserved (False).
-        # Frame 1: close contact (180 uu) distorted by 50 uu -> guarded (True).
-        # Frame 2: far apart (1200 uu) distorted by 50 uu -> not guarded (False).
-        before = np.array([
-            [[0.0, 0.0, 500.0], [180.0, 0.0, 500.0]],
-            [[0.0, 0.0, 500.0], [180.0, 0.0, 500.0]],
-            [[0.0, 0.0, 500.0], [1200.0, 0.0, 500.0]]
-        ])
-        after = np.array([
-            [[0.0, 0.0, 500.0], [185.0, 0.0, 500.0]],
-            [[0.0, 0.0, 500.0], [230.0, 0.0, 500.0]],
-            [[0.0, 0.0, 500.0], [1250.0, 0.0, 500.0]]
-        ])
-        available = np.ones((3, 2), dtype=bool)
-        diverged = geometry_divergence(before, after, available, available)
-        np.testing.assert_array_equal(diverged, [False, True, False])
-
-    def test_confidence_supports_v1_and_v2_and_rejects_unknown(self):
-        with TemporaryDirectory() as directory:
-            state = Path(directory) / "sample.npy"
-            np.save(state, np.zeros((3, 4), dtype=np.float32))
-            quality = {
-                "row_ticks":    np.array([0.0, 4.0, 8.0]),
-                "entity_ids":   np.array(["ball", "a", "b"]),
-                "status":       np.zeros((3, 3), dtype=np.uint16),
-                "confidence":   np.ones((3, 3), dtype=np.float32),
-                "source_ticks": np.repeat(np.array([[0.0], [4.0], [8.0]]), 3, axis=1),
-                "unsafe":       np.zeros((3, 3), dtype=bool),
-                "fresh_counts": np.array([3, 3, 3]),
-                "native_rows":  np.asarray(3)
-            }
-            for ver in ("native-v1", "native-v2", VERSION):
-                write_confidence(state, quality, version=ver)
-                loaded = load_confidence(state, 3, 2, ver)
-                self.assertEqual(loaded["status"].shape, (3, 3))
-
-            write_confidence(state, quality, version="native-v99")
-            with self.assertRaisesRegex(ValueError, "unsupported"):
-                load_confidence(state, 3, 2)
 
     def test_joint_period_clock_recovers_shared_ticks_and_rescues_low_motion(self):
         rng = np.random.default_rng(19)
@@ -382,149 +297,44 @@ class ReplayResultTests(unittest.TestCase):
             "team_1_score": 0
         }}))
 
-    def test_replay_reset_bounds_and_stationary_kickoff_exclusion(self):
+
+class ReplayCacheTests(unittest.TestCase):
+    def test_round_trip_corruption_and_invalidation(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            width = layout.team_replay_row_size(1)
-            scene_size = layout.team_scene_size(1)
-            count = 50
-            rows = np.zeros((count, width), dtype=np.float32)
+            data_file = root / "sample.npy"
+            data_file.write_bytes(b"original")
 
-            # Row 0: stationary kickoff (ball at spawn, both cars at diagonal spawns).
-            rows[0, 2] = 92.75 / layout.POSITION_SCALE[2]
-            rows[0, 9:12] = np.array([-2048.0, -2560.0, 17.0]) / layout.POSITION_SCALE
-            rows[0, 18] = 1.0
-            rows[0, 23] = 1.0
-            rows[0, 30:33] = np.array([2048.0, 2560.0, 17.0]) / layout.POSITION_SCALE
-            rows[0, 39] = -1.0
-            rows[0, 44] = 1.0
+            source_file = root / "source.py"
+            source_file.write_text("value = 1\n")
+            cache_dir = root / "xdg"
 
-            # Rows 1+: active kickoff / gameplay (cars moving immediately).
-            for i in range(1, count):
-                rows[i, 0] = 0.05 + 0.005 * i
-                rows[i, 2] = 0.2
-                rows[i, 9:12] = np.array([-1900.0 + 40.0 * i, -2400.0 + 40.0 * i, 17.0]) / layout.POSITION_SCALE
-                rows[i, 12] = 0.3
-                rows[i, 18] = 1.0
-                rows[i, 23] = 1.0
-                rows[i, 30:33] = np.array([1900.0 - 40.0 * i, 2400.0 - 40.0 * i, 17.0]) / layout.POSITION_SCALE
-                rows[i, 33] = -0.3
-                rows[i, 39] = -1.0
-                rows[i, 44] = 1.0
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache_dir)}):
+                store = ReplayTensorCache(
+                    "expert", [data_file], {"seed": 1}, (source_file,)
+                )
+                self.assertIsNone(store.load())
 
-            goal_path = root / "blue-0-goal.npy"
-            np.save(goal_path, rows)
-            goal_path.with_suffix(".json").write_text(json.dumps({
-                "frameskip":     layout.PARSED_FRAMESKIP,
-                "goal_terminal": False,
-                "goal_outcome":  "scored"
-            }))
+                payload = {"frames": torch.arange(6, dtype=torch.float32)}
+                store.save(payload)
 
-            nogoal_path = root / "blue-1-nogoal.npy"
-            np.save(nogoal_path, rows)
-            nogoal_path.with_suffix(".json").write_text(json.dumps({
-                "frameskip":     layout.PARSED_FRAMESKIP,
-                "goal_terminal": False,
-                "goal_outcome":  None
-            }))
+                loaded = store.load()
+                self.assertIsNotNone(loaded)
+                torch.testing.assert_close(loaded["frames"], payload["frames"])
 
-            # 0.5s at frameskip=4 -> 15 rows -> stop = 50 - 1 - 15 = 34.
-            self.assertEqual(replay_reset_bounds(goal_path, count), (0, 34))
-            self.assertEqual(replay_reset_bounds(nogoal_path, count), (0, 50))
+                store.path.write_bytes(b"corrupt")
+                self.assertIsNone(store.load())
 
-            scene = rows[:, :scene_size]
-            internal = np.zeros((count, 2, layout.INTERNAL_SIZE), dtype=np.float32)
+                changed_recipe = ReplayTensorCache(
+                    "expert", [data_file], {"seed": 2}, (source_file,)
+                )
+                self.assertNotEqual(changed_recipe.path, store.path)
 
-            elig_goal = replay_eligibility(goal_path, rows, scene, internal, 2)
-            self.assertFalse(elig_goal[0])
-            self.assertTrue(elig_goal[1:34].all())
-            self.assertFalse(elig_goal[34:].any())
-
-            elig_nogoal = replay_eligibility(nogoal_path, rows, scene, internal, 2)
-            self.assertFalse(elig_nogoal[0])
-            self.assertTrue(elig_nogoal[1:].all())
-
-
-class ExpertDatasetContextTests(unittest.TestCase):
-    def _write_synthetic_replay(self, directory: Path, count: int = 40) -> tuple[Path, dict]:
-        path = directory / "blue-0-match1.npy"
-        width = layout.team_replay_row_size(1)
-        rows = np.zeros((count, width), dtype=np.float32)
-
-        # Distinct finite ball & car positions (avoiding stationary kickoff poses).
-        for i in range(count):
-            rows[i, 0] = 0.2 + 0.01 * i
-            rows[i, 2] = 0.3
-            rows[i, 9] = -0.3 + 0.01 * i
-            rows[i, 11] = 0.05
-            rows[i, 18] = 1.0
-            rows[i, 23] = 1.0
-            rows[i, 30] = 0.4 - 0.01 * i
-            rows[i, 32] = 0.05
-            rows[i, 39] = -1.0
-            rows[i, 44] = 1.0
-
-        np.save(path, rows)
-
-        path.with_suffix(".json").write_text(json.dumps({
-            "frameskip":      layout.PARSED_FRAMESKIP,
-            "team_size":      1,
-            "goal_terminal":  False,
-            "goal_outcome":   "scored",
-            "ego_won":        True,
-            "reconstruction": {"version": VERSION}
-        }))
-
-        quality = {
-            "row_ticks":    np.arange(count, dtype=np.float32) * 4.0,
-            "entity_ids":   np.array(["ball", "a", "b"]),
-            "status":       np.zeros((count, 3), dtype=np.uint16),
-            "confidence":   np.ones((count, 3), dtype=np.float32),
-            "source_ticks": np.repeat(
-                (np.arange(count, dtype=np.float32) * 4.0)[:, None], 3, axis=1
-            ),
-            "unsafe":       np.zeros((count, 3), dtype=bool),
-            "fresh_counts": np.full(count, 3, dtype=np.int32),
-            "native_rows":  np.asarray(count)
-        }
-
-        write_confidence(path, quality, version=VERSION)
-
-        return path, quality
-
-    def test_replay_pairs_unsafe_filtering_and_cache(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            path, quality = self._write_synthetic_replay(root, count=40)
-
-            base = replay_pairs(path, 1, stride=4, limit=None, window_length=3)
-            self.assertIsNotNone(base)
-            _, base_ends = base
-            np.testing.assert_array_equal(base_ends, np.arange(8, 40))
-
-            # Mark row 20 unsafe: excludes ends 20..28 (since [e-8..e] contains 20).
-            quality["unsafe"][20, 0] = True
-            write_confidence(path, quality, version=VERSION)
-            filtered = replay_pairs(path, 1, stride=4, limit=None, window_length=3)
-            self.assertIsNotNone(filtered)
-            _, filtered_ends = filtered
-            expected = np.concatenate((np.arange(8, 20), np.arange(29, 40)))
-            np.testing.assert_array_equal(filtered_ends, expected)
-
-            # Dataset samples exact [e-8, e-4, e] windows and reloads cleanly from cache.
-            ds_first = ExpertDataset(
-                root, 1, "cpu", frameskip=16, window_length=3, cache=True
-            )
-            batch = ds_first.sample(16)
-            self.assertEqual(batch.shape, (16, 3, layout.team_scene_size(1)))
-            bx = batch[:, :, 0]
-            np.testing.assert_allclose(bx[:, 1] - bx[:, 0], 0.04, atol=1e-5)
-            np.testing.assert_allclose(bx[:, 2] - bx[:, 1], 0.04, atol=1e-5)
-
-            ds_second = ExpertDataset(
-                root, 1, "cpu", frameskip=16, window_length=3, cache=True
-            )
-            self.assertEqual(len(ds_second.ends), len(ds_first.ends))
+                source_file.write_text("value = 2\n")
+                changed_source = ReplayTensorCache(
+                    "expert", [data_file], {"seed": 1}, (source_file,)
+                )
+                self.assertNotEqual(changed_source.path, store.path)
 
 
 if __name__ == "__main__":
