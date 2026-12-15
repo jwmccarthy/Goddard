@@ -45,6 +45,30 @@ def build_env(
     )
 
 
+def _configure_residual_actor(
+    agent:            Agent,
+    observation_size: int,
+    args:             Namespace
+) -> None:
+    if not getattr(args, "residual_policy", False):
+        return
+
+    attach_residual_actor(agent, observation_size, vars(args))
+
+    if args.resume:
+        return
+
+    payload = read_checkpoint(args.base_checkpoint)
+    actor = {
+        key.removeprefix("actor."): value
+        for key, value in payload["agent"].items()
+        if key.startswith("actor.")
+    }
+
+    agent.actor.base.load_state_dict(actor, strict=True)
+    read_checkpoint.cache_clear()
+
+
 def prepare(
     args:     Namespace,
     shaping:  bool = False,
@@ -63,8 +87,9 @@ def prepare(
     env = build_env(args, capture_events=shaping, fast_env=fast_env)
 
     try:
+        observation_size = env.single_observation_space.shape[0]
         agent = Agent(
-            env.single_observation_space.shape[0],
+            observation_size,
             env.single_action_space.nvec,
             env.action_codec,
             args.hidden_size,
@@ -75,23 +100,7 @@ def prepare(
             critic_layers=args.critic_layers
         )
 
-        if getattr(args, "residual_policy", False):
-            attach_residual_actor(
-                agent, env.single_observation_space.shape[0], vars(args)
-            )
-
-            if not args.resume:
-                payload = read_checkpoint(args.base_checkpoint)
-
-                actor = {
-                    key.removeprefix("actor."): value
-                    for key, value in payload["agent"].items()
-                    if key.startswith("actor.")
-                }
-
-                agent.actor.base.load_state_dict(actor, strict=True)
-                read_checkpoint.cache_clear()
-
+        _configure_residual_actor(agent, observation_size, args)
         agent = agent.to(env.device)
 
         optimizer = torch.optim.Adam(
@@ -107,7 +116,7 @@ def prepare(
         rollout = Rollout.allocate(
             args.rollout,
             env.n_envs,
-            env.single_observation_space.shape[0],
+            observation_size,
             len(env.single_action_space.nvec),
             env.device
         )
@@ -132,16 +141,20 @@ def compile_functions(
     loss_function = ppo_loss
     gae_function = compute_gae
 
-    if args.compile:
-        configure_compilation_warnings()
+    if not args.compile:
+        return policy, loss_function, gae_function
 
-        mode = compilation_mode(
-            cuda_graphs=args.cuda_graphs,
-            autotune=args.compile_autotune
-        )
-        if not use_fast_policy:
-            policy = torch.compile(policy, fullgraph=True, mode=mode)
-        loss_function = torch.compile(loss_function, fullgraph=True, mode=mode)
-        gae_function = torch.compile(gae_function, fullgraph=True)
+    configure_compilation_warnings()
+
+    mode = compilation_mode(
+        cuda_graphs=args.cuda_graphs,
+        autotune=args.compile_autotune
+    )
+
+    if not use_fast_policy:
+        policy = torch.compile(policy, fullgraph=True, mode=mode)
+
+    loss_function = torch.compile(loss_function, fullgraph=True, mode=mode)
+    gae_function = torch.compile(gae_function, fullgraph=True)
 
     return policy, loss_function, gae_function

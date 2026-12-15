@@ -46,21 +46,23 @@ def _extract_relu_mlp_layers(module: nn.Module) -> list[nn.Linear] | None:
         return None
 
     children = list(module.children())
+
     if len(children) < 3 or len(children) % 2 == 0:
         return None
 
-    linears: list[nn.Linear] = []
-    for index, child in enumerate(children):
-        if index % 2 == 0:
-            if not isinstance(child, nn.Linear) or child.bias is None:
-                return None
-            if not child.weight.requires_grad or not child.bias.requires_grad:
-                return None
-            linears.append(child)
-        elif not isinstance(child, nn.ReLU):
-            return None
+    if not all(isinstance(child, nn.ReLU) for child in children[1::2]):
+        return None
 
-    return linears
+    linears = children[0::2]
+    valid = all(
+        isinstance(layer, nn.Linear)
+        and layer.bias is not None
+        and layer.weight.requires_grad
+        and layer.bias.requires_grad
+        for layer in linears
+    )
+
+    return linears if valid else None
 
 
 def _supports_fast_agent_arch(agent: nn.Module, args: Namespace) -> bool:
@@ -75,6 +77,7 @@ def _supports_fast_agent_arch(agent: nn.Module, args: Namespace) -> bool:
 
     actor_layers = _extract_relu_mlp_layers(agent.actor)
     critic_layers = _extract_relu_mlp_layers(agent.critic)
+
     if actor_layers is None or critic_layers is None:
         return False
 
@@ -86,6 +89,7 @@ def _supports_fast_agent_arch(agent: nn.Module, args: Namespace) -> bool:
 
     params = list(agent.parameters())
     devices = {p.device for p in params}
+
     if len(devices) != 1 or next(iter(devices)).type != "cuda":
         return False
 
@@ -105,10 +109,12 @@ def supports_fast_ppo(
     orig_loss = getattr(
         loss_function, "_torchdynamo_orig_callable", loss_function
     )
+
     if orig_loss is not ppo_loss or not _supports_fast_agent_arch(agent, args):
         return False
 
     groups = optimizer.param_groups
+
     if (
         type(optimizer) not in (torch.optim.Adam, torch.optim.AdamW)
         or not all(group.get("fused", False) for group in groups)
@@ -119,6 +125,7 @@ def supports_fast_ppo(
 
     params = list(agent.parameters())
     opt_params = [p for group in groups for p in group["params"]]
+
     return len(opt_params) == len(params) and set(opt_params) == set(params)
 
 
@@ -263,6 +270,7 @@ def _bf16_linear_relu_fwd(
 
     b = tl.load(B_ptr + rn, mask=rn < N, other=0.0).to(tl.float32)
     y = tl.maximum(acc + b[None, :], 0.0)
+
     tl.store(
         Y_ptr + rm[:, None] * sy_m + rn[None, :] * sy_n,
         y.to(tl.bfloat16),
@@ -305,8 +313,10 @@ def _bf16_dgrad_drelu_bgrad(
         mask=mask_out,
         other=0.0
     ).to(tl.float32)
+
     out = tl.where(y_prev > 0.0, acc, 0.0)
     tl.atomic_add(dBprev_ptr + rn, tl.sum(out, axis=0), mask=rn < N_prev)
+
     tl.store(
         dZprev_ptr + rm[:, None] * sy_m + rn[None, :] * sy_n,
         out.to(tl.bfloat16),
@@ -391,15 +401,18 @@ def _eval_head3(logits_ptr, bias_ptr, actions_ptr, base, abase, col0, head_idx, 
     l0 = _load_logit(logits_ptr, bias_ptr, base, col0 + 0, mask_m)
     l1 = _load_logit(logits_ptr, bias_ptr, base, col0 + 1, mask_m)
     l2 = _load_logit(logits_ptr, bias_ptr, base, col0 + 2, mask_m)
+
     mx = tl.maximum(tl.maximum(l0, l1), l2)
     e0, e1, e2 = tl.exp(l0 - mx), tl.exp(l1 - mx), tl.exp(l2 - mx)
     s = e0 + e1 + e2
     lse = mx + tl.log(s)
-    lp0, lp1, lp2 = l0 - lse, l1 - lse, l2 - lse
     inv_s = 1.0 / s
+
+    lp0, lp1, lp2 = l0 - lse, l1 - lse, l2 - lse
     p0, p1, p2 = e0 * inv_s, e1 * inv_s, e2 * inv_s
     lp_a = tl.where(act == 0, lp0, tl.where(act == 1, lp1, lp2))
     ent = -(p0 * lp0 + p1 * lp1 + p2 * lp2)
+
     return act, lp_a, ent, p0, p1, p2, lp0, lp1, lp2
 
 
@@ -408,15 +421,18 @@ def _eval_head2(logits_ptr, bias_ptr, actions_ptr, base, abase, col0, head_idx, 
     act = tl.load(actions_ptr + abase + head_idx, mask=mask_m, other=0).to(tl.int32)
     l0 = _load_logit(logits_ptr, bias_ptr, base, col0 + 0, mask_m)
     l1 = tl.where(avail, _load_logit(logits_ptr, bias_ptr, base, col0 + 1, mask_m), -1e9)
+
     mx = tl.maximum(l0, l1)
     e0, e1 = tl.exp(l0 - mx), tl.exp(l1 - mx)
     s = e0 + e1
     lse = mx + tl.log(s)
-    lp0, lp1 = l0 - lse, l1 - lse
     inv_s = 1.0 / s
+
+    lp0, lp1 = l0 - lse, l1 - lse
     p0, p1 = e0 * inv_s, e1 * inv_s
     lp_a = tl.where(act == 0, lp0, lp1)
     ent = -(p0 * lp0 + tl.where(avail, p1 * lp1, 0.0))
+
     return act, lp_a, ent, p0, p1, lp0, lp1
 
 
@@ -429,9 +445,11 @@ def _write_head3_grad(
     d0 = g_lp * (tl.where(act == 0, 1.0, 0.0) - p0) + g_ent * p0 * (lp0 + ent)
     d1 = g_lp * (tl.where(act == 1, 1.0, 0.0) - p1) + g_ent * p1 * (lp1 + ent)
     d2 = g_lp * (tl.where(act == 2, 1.0, 0.0) - p2) + g_ent * p2 * (lp2 + ent)
+
     tl.store(dlogits_ptr + base + col0 + 0, d0.to(tl.bfloat16), mask=mask_m)
     tl.store(dlogits_ptr + base + col0 + 1, d1.to(tl.bfloat16), mask=mask_m)
     tl.store(dlogits_ptr + base + col0 + 2, d2.to(tl.bfloat16), mask=mask_m)
+
     tl.atomic_add(db_last_ptr + col0 + 0, tl.sum(d0, axis=0))
     tl.atomic_add(db_last_ptr + col0 + 1, tl.sum(d1, axis=0))
     tl.atomic_add(db_last_ptr + col0 + 2, tl.sum(d2, axis=0))
@@ -449,8 +467,10 @@ def _write_head2_grad(
         g_lp * (tl.where(act == 1, 1.0, 0.0) - p1) + g_ent * p1 * (lp1 + ent),
         0.0
     )
+
     tl.store(dlogits_ptr + base + col0 + 0, d0.to(tl.bfloat16), mask=mask_m)
     tl.store(dlogits_ptr + base + col0 + 1, d1.to(tl.bfloat16), mask=mask_m)
+
     tl.atomic_add(db_last_ptr + col0 + 0, tl.sum(d0, axis=0))
     tl.atomic_add(db_last_ptr + col0 + 1, tl.sum(d1, axis=0))
 
@@ -541,13 +561,16 @@ def _sample_write_head3(
     z0 = _load_logit(logits_ptr, bias_ptr, base, col0 + 0, mask_m)
     z1 = _load_logit(logits_ptr, bias_ptr, base, col0 + 1, mask_m)
     z2 = _load_logit(logits_ptr, bias_ptr, base, col0 + 2, mask_m)
+
     s0, s1, s2 = z0 + g0, z1 + g1, z2 + g2
     act = tl.where((s0 >= s1) & (s0 >= s2), 0, tl.where(s1 >= s2, 1, 2))
     mx = tl.maximum(tl.maximum(z0, z1), z2)
     lse = mx + tl.log(tl.exp(z0 - mx) + tl.exp(z1 - mx) + tl.exp(z2 - mx))
     lp = tl.where(act == 0, z0, tl.where(act == 1, z1, z2)) - lse
+
     tl.store(out_u8_ptr + abase + head_idx, act.to(tl.uint8), mask=mask_m)
     tl.store(out_i32_ptr + abase + head_idx, act.to(tl.int32), mask=mask_m)
+
     return lp
 
 
@@ -558,12 +581,15 @@ def _sample_write_head2(
 ):
     z0 = _load_logit(logits_ptr, bias_ptr, base, col0 + 0, mask_m)
     z1 = tl.where(avail, _load_logit(logits_ptr, bias_ptr, base, col0 + 1, mask_m), -1e9)
+
     act = tl.where(avail & ((z1 + g1) > (z0 + g0)), 1, 0)
     mx = tl.maximum(z0, z1)
     lse = mx + tl.log(tl.exp(z0 - mx) + tl.exp(z1 - mx))
     lp = tl.where(act == 0, z0, z1) - lse
+
     tl.store(out_u8_ptr + abase + head_idx, act.to(tl.uint8), mask=mask_m)
     tl.store(out_i32_ptr + abase + head_idx, act.to(tl.int32), mask=mask_m)
+
     return lp
 
 
@@ -614,10 +640,12 @@ def _mlp_hidden_forward(
     m:           int
 ) -> torch.Tensor:
     inp = x
+
     for i, buf in enumerate(hidden_bufs):
         out = buf[:m]
         wi, bi = weights_bf[i], biases_bf[i]
         n_out, k_in = wi.shape
+
         _bf16_linear_relu_fwd[
             lambda meta, _m=m, _n=n_out: (
                 triton.cdiv(_m, meta["BM"]) * triton.cdiv(_n, meta["BN"]),
@@ -629,6 +657,7 @@ def _mlp_hidden_forward(
             out.stride(0), out.stride(1)
         )
         inp = out
+
     return inp
 
 
@@ -643,13 +672,16 @@ def _mlp_hidden_backward(
     m:           int
 ) -> None:
     dz_alt = dz_b
+
     for i in range(len(hidden_bufs) - 1, 0, -1):
         h_prev = hidden_bufs[i - 1][:m]
         layers[i].weight.grad.add_(mm_f32(dz_cur.t(), h_prev))
+
         n_prev = h_prev.shape[1]
         n_next = dz_cur.shape[1]
         dz_next = dz_alt[:m, :n_prev]
         wi = weights_bf[i]
+
         _bf16_dgrad_drelu_bgrad[
             lambda meta, _m=m, _n=n_prev: (
                 triton.cdiv(_m, meta["BM"]) * triton.cdiv(_n, meta["BN"]),
@@ -721,6 +753,7 @@ class FastCollectPolicy:
         self._obs_buf = torch.empty((n, self.obs_dim), dtype=torch.float32, device=self.device)
         self._obs_bf = torch.empty((n, self.obs_dim), dtype=torch.bfloat16, device=self.device)
         self._mask_flags = torch.empty(n, dtype=torch.uint8, device=self.device)
+
         self._actor_h = [
             torch.empty((n, layer.out_features), dtype=torch.bfloat16, device=self.device)
             for layer in self.actor_layers[:-1]
@@ -729,6 +762,7 @@ class FastCollectPolicy:
             torch.empty((n, layer.out_features), dtype=torch.bfloat16, device=self.device)
             for layer in self.critic_layers[:-1]
         ]
+
         self._logits = torch.empty((n, 18), dtype=torch.float32, device=self.device)
         self._val_2d = torch.empty((n, 1), dtype=torch.float32, device=self.device)
         self._values = torch.empty(n, dtype=torch.float32, device=self.device)
@@ -795,18 +829,25 @@ class FastCollectPolicy:
         self._obs_buf.copy_(observations)
 
         if self.args.cuda_graphs:
-            if self._graph is None:
-                self._graph = capture_cuda_graph(
-                    self.device, lambda: self._run_body(self._obs_buf)
-                )
-            self._graph.replay()
+            self._replay_graph()
         else:
             self._run_body(self._obs_buf)
 
         assert self._act_u8 is not None and self._lp is not None
         assert self._values is not None and self._act_i32 is not None
         self.last_int32_actions = self._act_i32
+
         return (self._act_u8, self._lp, None, self._values)
+
+    def _replay_graph(self) -> None:
+        assert self._obs_buf is not None
+
+        if self._graph is None:
+            self._graph = capture_cuda_graph(
+                self.device, lambda: self._run_body(self._obs_buf)
+            )
+
+        self._graph.replay()
 
 
 # ---------------------------------------------------------------------------
@@ -1090,6 +1131,27 @@ class FastPPOUpdateEngine:
         self._metrics_sum.zero_()
         self._warmed_up = True
 
+    def _step_minibatch(
+        self,
+        batch:           torch.Tensor,
+        tensors:         tuple[torch.Tensor, ...],
+        use_graph:       bool,
+        clip_coef:       float,
+        vf_coef:         float,
+        max_norm:        float,
+        critic_max_norm: float
+    ) -> None:
+        if use_graph and len(batch) == self.minibatch_size:
+            self._batch_buf.copy_(batch)
+            assert self._graph is not None
+            self._graph.replay()
+
+            return
+
+        self._run_minibatch_body(
+            batch, tensors, clip_coef, vf_coef, max_norm, critic_max_norm
+        )
+
     def update(self, batch_state: PPOBatch) -> dict[str, float]:
         prepare_capturable_optimizer(
             self.optimizer, self.agent.parameters(), self.device, self._lr_tensors
@@ -1109,33 +1171,26 @@ class FastPPOUpdateEngine:
 
         tensors = tuple(t.contiguous() for t in batch_state.tensors)
         n_total = len(tensors[0])
+        clip = float(clip_coef)
+        vf = float(vf_coef)
         max_norm = float(self.args.max_gradient_norm)
         critic_max_norm = float(batch_state.critic_max_norm)
         use_graph = self.args.cuda_graphs and n_total >= self.minibatch_size
 
         if use_graph:
-            self._ensure_graph(
-                tensors, float(clip_coef), float(vf_coef), max_norm, critic_max_norm
-            )
+            self._ensure_graph(tensors, clip, vf, max_norm, critic_max_norm)
         else:
-            self._ensure_warmup(
-                tensors, float(clip_coef), float(vf_coef), max_norm, critic_max_norm
-            )
+            self._ensure_warmup(tensors, clip, vf, max_norm, critic_max_norm)
 
         updates = 0
+
         for _ in range(self.args.update_epochs):
             indices = torch.randperm(n_total, device=self.device)
 
             for batch in indices.split(self.minibatch_size):
-                if use_graph and len(batch) == self.minibatch_size:
-                    self._batch_buf.copy_(batch)
-                    assert self._graph is not None
-                    self._graph.replay()
-                else:
-                    self._run_minibatch_body(
-                        batch, tensors,
-                        float(clip_coef), float(vf_coef), max_norm, critic_max_norm
-                    )
+                self._step_minibatch(
+                    batch, tensors, use_graph, clip, vf, max_norm, critic_max_norm
+                )
                 updates += 1
 
         if self._found_inf.item():

@@ -47,11 +47,13 @@ def train(run: TrainingRun) -> None:
         metrics.update(run.update_policy())
         run.add_common_metrics(metrics, gamma)
 
-        if run.finish(metrics, started):
-            run.save(**imitation.state_dict())
+        if not run.finish(metrics, started):
+            continue
 
-            for name, value in imitation.holdout_metrics(run.rollout).items():
-                run.writer.add_scalar(name, value, run.step * args.frameskip)
+        run.save(**imitation.state_dict())
+
+        for name, value in imitation.holdout_metrics(run.rollout).items():
+            run.writer.add_scalar(name, value, run.step * args.frameskip)
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -346,6 +348,7 @@ def check_imitation_arguments(
         )
 
     default_pooling = parser.get_default("discriminator_forward_kl_pooling")
+
     if (
         args.discriminator_reward != "forward-kl"
         and args.discriminator_forward_kl_pooling != default_pooling

@@ -180,6 +180,25 @@ def replay_pairs(
     return (scene, candidates[valid]) if valid.any() else None
 
 
+def _expert_cache(paths: list[Path], recipe: dict) -> ReplayTensorCache:
+    root = Path(__file__).parent
+    sources = tuple(
+        root / name
+        for name in (
+            "dataset.py",
+            "layout.py",
+            "confidence.py",
+            "quality.py",
+            "results.py",
+            "reconstruction.py",
+            "timing.py",
+            "utils.py"
+        )
+    )
+
+    return ReplayTensorCache("expert", paths, recipe, sources)
+
+
 class ExpertDataset:
     """Strided scene windows that never cross resets or invalid rows."""
 
@@ -206,11 +225,7 @@ class ExpertDataset:
         self.span = self.stride * (window_length - 1)
 
         target = torch.device(device)
-        frame_dtype = (
-            storage_dtype
-            if storage_dtype is not None
-            else torch.float32
-        )
+        frame_dtype = storage_dtype if storage_dtype is not None else torch.float32
 
         _, paths = replay_paths(directory, team_size)
         paths = winning_perspectives(
@@ -227,37 +242,18 @@ class ExpertDataset:
         if frame_limit is not None:
             np.random.default_rng(seed).shuffle(paths)
 
-        store = None
-        data = None
-
-        if cache:
-            root = Path(__file__).parent
-            sources = tuple(
-                root / name
-                for name in (
-                    "dataset.py",
-                    "layout.py",
-                    "confidence.py",
-                    "quality.py",
-                    "results.py",
-                    "reconstruction.py",
-                    "timing.py",
-                    "utils.py"
-                )
-            )
-            recipe = {
-                "team_size":        team_size,
-                "frameskip":        frameskip,
-                "frame_limit":      frame_limit,
-                "seed":             seed,
-                "window_length":    window_length,
-                "holdout_fraction": holdout_fraction,
-                "holdout":          holdout,
-                "unknown_results":  unknown_results
-            }
-
-            store = ReplayTensorCache("expert", paths, recipe, sources)
-            data = store.load()
+        recipe = {
+            "team_size":        team_size,
+            "frameskip":        frameskip,
+            "frame_limit":      frame_limit,
+            "seed":             seed,
+            "window_length":    window_length,
+            "holdout_fraction": holdout_fraction,
+            "holdout":          holdout,
+            "unknown_results":  unknown_results
+        }
+        store = _expert_cache(paths, recipe) if cache else None
+        data = store.load() if store is not None else None
 
         if data is None:
             chunks, ends = self.load_pairs(paths, team_size, frame_limit)
@@ -278,6 +274,7 @@ class ExpertDataset:
             if target.type == "cuda" and len(data["frames"]) < 2**31
             else torch.int64
         )
+
         self.frames = data["frames"].to(device=target, dtype=frame_dtype)
         self.ends = data["ends"].to(device=target, dtype=end_dtype)
         self.offsets = torch.arange(

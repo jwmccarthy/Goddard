@@ -30,6 +30,18 @@ class ViewerHandler(SimpleHTTPRequestHandler):
         self.match = match
         super().__init__(*args, directory=str(WEB_ROOT), **kwargs)
 
+    def _next_frame(self, revision: int) -> tuple[int, str | None]:
+        with self.match.condition:
+            self.match.condition.wait_for(
+                lambda: (
+                    self.match.revision != revision
+                    or self.match.stopped.is_set()
+                ),
+                timeout=5
+            )
+
+            return (self.match.revision, self.match.data)
+
     def do_GET(self) -> None:
         if self.path.split("?", 1)[0] != "/state":
             return super().do_GET()
@@ -47,13 +59,7 @@ class ViewerHandler(SimpleHTTPRequestHandler):
 
         try:
             while not self.match.stopped.is_set():
-                with self.match.condition:
-                    self.match.condition.wait_for(
-                        lambda: self.match.revision != revision or self.match.stopped.is_set(),
-                        timeout=5
-                    )
-                    revision, data = (self.match.revision, self.match.data)
-
+                revision, data = self._next_frame(revision)
                 message = f"data: {data}\n\n" if data else ": waiting\n\n"
 
                 self.wfile.write(message.encode())
@@ -102,6 +108,22 @@ class ViewerHandler(SimpleHTTPRequestHandler):
         return
 
 
+def _normalize_sample_flag(argv: list[str]) -> list[str]:
+    """Allow a bare --sample before the positional checkpoint."""
+    normalized = list(argv)
+
+    for index, (option, value) in enumerate(zip(normalized, normalized[1:])):
+        if option != "--sample":
+            continue
+
+        try:
+            float(value)
+        except ValueError:
+            normalized[index] = "--sample=1"
+
+    return normalized
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Watch a Goddard checkpoint in the browser.")
     parser.add_argument("checkpoint", type=Path)
@@ -127,16 +149,8 @@ def parse_arguments() -> argparse.Namespace:
 
     parser.add_argument("--replay-dir", type=Path)
 
-    # A bare --sample can also precede the positional checkpoint.
-    argv = sys.argv[1:]
-    for index, (option, value) in enumerate(zip(argv, argv[1:])):
-        if option == "--sample":
-            try:
-                float(value)
-            except ValueError:
-                argv[index] = "--sample=1"
+    args = parser.parse_args(_normalize_sample_flag(sys.argv[1:]))
 
-    args = parser.parse_args(argv)
     if not math.isfinite(args.sample) or args.sample < 0:
         parser.error("--sample temperature must be finite and nonnegative")
 

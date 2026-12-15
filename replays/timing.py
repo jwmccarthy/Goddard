@@ -334,6 +334,78 @@ def shared_frame_clock(
     return clock
 
 
+def _rescue_shared_intervals(
+    good:       np.ndarray,
+    dt_fit:     np.ndarray,
+    status:     np.ndarray,
+    confidence: np.ndarray,
+    reference:  np.ndarray,
+    boundary:   np.ndarray,
+    available:  np.ndarray,
+    position:   np.ndarray,
+    velocity:   np.ndarray
+) -> None:
+    rescuable = (
+        ~good
+        & ~boundary
+        & available[:-1]
+        & available[1:]
+        & ((status & int(Status.LOW_MOTION | Status.AMBIGUOUS)) != 0)
+    )
+
+    if not rescuable.any():
+        return
+
+    idx = np.flatnonzero(rescuable)
+    dt_shared = np.rint(reference[idx + 1] - reference[idx]).clip(1.0, 24.0)
+    duration = dt_shared / TICK_RATE
+
+    p0, p1 = position[idx], position[idx + 1]
+    v0, v1 = velocity[idx], velocity[idx + 1]
+    acceleration = (v1 - v0) / duration[:, None]
+
+    predicted = (
+        p0
+        + v0 * duration[:, None]
+        + 0.5
+        * acceleration
+        * (duration * (duration + 1.0 / TICK_RATE))[:, None]
+    )
+
+    ok = magnitude(p1 - predicted) < 2.0
+    rescued = idx[ok]
+
+    if not len(rescued):
+        return
+
+    good[rescued] = True
+    dt_fit[rescued] = dt_shared[ok]
+    status[rescued] |= int(Status.ESTIMATED | Status.JOINT_TIMING)
+    confidence[rescued] = np.maximum(confidence[rescued], 0.85)
+
+
+def _try_align_span(
+    clock:         np.ndarray,
+    status:        np.ndarray,
+    ticks:         np.ndarray,
+    reference:     np.ndarray,
+    dt_fit:        np.ndarray,
+    start:         int,
+    stop:          int,
+    maximum_shift: float
+) -> bool:
+    candidate = np.r_[0.0, np.cumsum(dt_fit[start:stop])]
+    candidate += np.median(reference[start : stop + 1] - candidate)
+
+    if np.max(np.abs(candidate - ticks[start : stop + 1])) > maximum_shift:
+        return False
+
+    clock[start : stop + 1] = candidate
+    status[start:stop] |= int(Status.JOINT_TIMING)
+
+    return True
+
+
 def joint_track_clock(
     ticks:         np.ndarray,
     fit:           TimingFit,
@@ -351,9 +423,10 @@ def joint_track_clock(
     Also rescues `LOW_MOTION` and `AMBIGUOUS` intervals whose shared-clock
     integer duration achieves a `< 2 uu` quadratic position fit.
     """
-
     count = len(ticks)
-    cleared = np.uint16(~int(Status.CONTACT_LOCK | Status.CLOCK_REJECTED) & 0xFFFF)
+    cleared = np.uint16(
+        ~int(Status.CONTACT_LOCK | Status.CLOCK_REJECTED) & 0xFFFF
+    )
     status = (fit.status & cleared).astype(np.uint16, copy=True)
     confidence = fit.confidence.copy()
 
@@ -363,60 +436,26 @@ def joint_track_clock(
     good = fit.accepted.copy()
     dt_fit = fit.ticks.copy()
 
-    rescuable = (
-        ~good
-        & ~boundary
-        & available[:-1]
-        & available[1:]
-        & ((status & int(Status.LOW_MOTION | Status.AMBIGUOUS)) != 0)
+    _rescue_shared_intervals(
+        good, dt_fit, status, confidence,
+        reference, boundary, available, position, velocity
     )
-
-    if rescuable.any():
-        idx = np.flatnonzero(rescuable)
-        dt_shared = np.rint(reference[idx + 1] - reference[idx]).clip(1.0, 24.0)
-        duration = dt_shared / TICK_RATE
-        p0, p1 = position[idx], position[idx + 1]
-        v0, v1 = velocity[idx], velocity[idx + 1]
-        acceleration = (v1 - v0) / duration[:, None]
-        predicted = (
-            p0
-            + v0 * duration[:, None]
-            + 0.5
-            * acceleration
-            * (duration * (duration + 1.0 / TICK_RATE))[:, None]
-        )
-        ok = magnitude(p1 - predicted) < 2.0
-        rescued = idx[ok]
-
-        if len(rescued):
-            good[rescued] = True
-            dt_fit[rescued] = dt_shared[ok]
-            status[rescued] |= int(Status.ESTIMATED | Status.JOINT_TIMING)
-            confidence[rescued] = np.maximum(confidence[rescued], 0.85)
 
     clock = reference.copy()
 
     for start, stop in zip(*run_bounds(good)):
-        candidate = np.r_[0.0, np.cumsum(dt_fit[start:stop])]
-        candidate += np.median(reference[start:stop + 1] - candidate)
-
-        if np.max(np.abs(candidate - ticks[start:stop + 1])) <= maximum_shift:
-            clock[start:stop + 1] = candidate
-            status[start:stop] |= int(Status.JOINT_TIMING)
+        if _try_align_span(
+            clock, status, ticks, reference, dt_fit, start, stop, maximum_shift
+        ):
             continue
 
         for sub_start in range(start, stop, subchunk):
             sub_stop = min(sub_start + subchunk, stop)
-            sub_cand = np.r_[0.0, np.cumsum(dt_fit[sub_start:sub_stop])]
-            sub_cand += np.median(reference[sub_start:sub_stop + 1] - sub_cand)
 
-            if (
-                np.max(np.abs(sub_cand - ticks[sub_start:sub_stop + 1]))
-                <= maximum_shift
+            if not _try_align_span(
+                clock, status, ticks, reference, dt_fit,
+                sub_start, sub_stop, maximum_shift
             ):
-                clock[sub_start:sub_stop + 1] = sub_cand
-                status[sub_start:sub_stop] |= int(Status.JOINT_TIMING)
-            else:
                 status[sub_start:sub_stop] |= int(Status.CLOCK_REJECTED)
 
     for index in range(count - 1):

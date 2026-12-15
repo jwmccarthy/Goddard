@@ -185,12 +185,11 @@ def sample_actions(
 
     log_probabilities = logits.log_softmax(-1)
 
-    if actions is None:
-        if sample:
-            noise = torch.empty_like(logits).exponential_().log()
-            actions = (logits - noise).argmax(-1)
-        else:
-            actions = logits.argmax(-1)
+    if actions is None and sample:
+        noise = torch.empty_like(logits).exponential_().log()
+        actions = (logits - noise).argmax(-1)
+    elif actions is None:
+        actions = logits.argmax(-1)
 
     log_prob = log_probabilities.gather(-1, actions.long().unsqueeze(-1))
     entropy = -(log_probabilities.exp() * log_probabilities).sum(-1)

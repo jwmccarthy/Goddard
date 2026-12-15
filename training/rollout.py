@@ -121,6 +121,90 @@ class Rollout:
         )
 
 
+def _select_step_actions(
+    rollout:       Rollout,
+    step:          int,
+    observation:   torch.Tensor,
+    actions:       torch.Tensor,
+    policy:        Policy,
+    opponent_pool: OpponentPool | None,
+    device:        torch.device,
+    bf16:          bool
+) -> torch.Tensor:
+    if opponent_pool is None:
+        cached = getattr(policy, "last_int32_actions", None)
+
+        return cached if cached is not None else actions.to(torch.int32)
+
+    rollout.learner_mask[step].copy_(opponent_pool.learner_mask())
+
+    with autocast(device, bf16):
+        opponent_pool.apply_actions(observation, rollout.actions[step])
+
+    return rollout.actions[step]
+
+
+def _record_step_done(
+    rollout:           Rollout,
+    step:              int,
+    final_observation: torch.Tensor,
+    done:              torch.Tensor,
+    truncated:         torch.Tensor
+) -> None:
+    if rollout.done_obs is None:
+        rollout.record_timeout(step, final_observation, truncated)
+
+        return
+
+    capture_done_obs(
+        final_observation,
+        done,
+        truncated,
+        step,
+        rollout.done_obs,
+        rollout.done_flat_idx,
+        rollout.done_is_trunc,
+        rollout.done_slot,
+        rollout.done_count
+    )
+
+
+def _record_step_transitions(
+    transitions:       TransitionPairs | None,
+    rollout:           Rollout,
+    env:               CARLTorchVectorEnv,
+    step:              int,
+    next_observation:  torch.Tensor,
+    final_observation: torch.Tensor,
+    done:              torch.Tensor,
+    terminated:        torch.Tensor
+) -> None:
+    if transitions is None:
+        return
+
+    score_delta = transition_score_delta(env)
+
+    if transitions.rollout_backed:
+        transitions.record_meta(step, terminated, score_delta)
+
+        return
+
+    prev = rollout.observations[step]
+
+    if prev.dtype != next_observation.dtype:
+        prev = prev.to(next_observation.dtype)
+
+    transitions.record(
+        step,
+        prev,
+        next_observation,
+        final_observation,
+        done,
+        terminated,
+        score_delta=score_delta
+    )
+
+
 @torch.no_grad()
 def collect(
     env:           CARLTorchVectorEnv,
@@ -144,8 +228,6 @@ def collect(
     elif rollout.learner_mask is None:
         rollout.learner_mask = torch.empty_like(rollout.dones)
 
-    use_done_capture = rollout.done_obs is not None
-
     for step in range(args.rollout):
         torch.compiler.cudagraph_mark_step_begin()
         rollout.observations[step].copy_(observation)
@@ -154,25 +236,23 @@ def collect(
             actions, log_prob, _, values = policy(observation)
 
         rollout.actions[step].copy_(actions)
-
-        if opponent_pool is not None:
-            rollout.learner_mask[step].copy_(opponent_pool.learner_mask())
-
-            with autocast(env.device, args.bf16):
-                opponent_pool.apply_actions(observation, rollout.actions[step])
-
-            step_actions = rollout.actions[step]
-        else:
-            cached = getattr(policy, "last_int32_actions", None)
-            step_actions = (
-                cached if cached is not None else actions.to(torch.int32)
-            )
-
         rollout.log_probs[step].copy_(log_prob)
         rollout.values[step].copy_(values)
 
-        result = env.step(step_actions)
-        next_observation, reward, terminated, truncated, info = result
+        step_actions = _select_step_actions(
+            rollout,
+            step,
+            observation,
+            actions,
+            policy,
+            opponent_pool,
+            env.device,
+            args.bf16
+        )
+
+        next_observation, reward, terminated, truncated, info = env.step(
+            step_actions
+        )
         next_observation = plain_tensor(next_observation)
         final_observation = plain_tensor(info["final_obs"])
         done = terminated | truncated
@@ -188,39 +268,17 @@ def collect(
                 env._team_sign
             )
 
-        if use_done_capture:
-            capture_done_obs(
-                final_observation,
-                done,
-                truncated,
-                step,
-                rollout.done_obs,
-                rollout.done_flat_idx,
-                rollout.done_is_trunc,
-                rollout.done_slot,
-                rollout.done_count
-            )
-        else:
-            rollout.record_timeout(step, final_observation, truncated)
-
-        if transitions is not None:
-            if transitions.rollout_backed:
-                transitions.record_meta(
-                    step, terminated, transition_score_delta(env)
-                )
-            else:
-                prev = rollout.observations[step]
-                if prev.dtype != next_observation.dtype:
-                    prev = prev.to(next_observation.dtype)
-                transitions.record(
-                    step,
-                    prev,
-                    next_observation,
-                    final_observation,
-                    done,
-                    terminated,
-                    score_delta=transition_score_delta(env)
-                )
+        _record_step_done(rollout, step, final_observation, done, truncated)
+        _record_step_transitions(
+            transitions,
+            rollout,
+            env,
+            step,
+            next_observation,
+            final_observation,
+            done,
+            terminated
+        )
 
         rollout.rewards[step].copy_(reward)
         rollout.dones[step].copy_(done)
@@ -249,20 +307,14 @@ def transition_score_delta(env: CARLTorchVectorEnv) -> torch.Tensor:
     return (score[:, None] * env._team_sign).reshape(-1)
 
 
-@torch.no_grad()
-def evaluate_timeouts(
-    agent:   Agent,
-    rollout: Rollout,
-    device:  torch.device,
-    args:    Namespace
-) -> None:
-    """Compact once at the rollout boundary and evaluate only true timeouts."""
-
+def _collect_timeout_targets(
+    rollout: Rollout
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     if rollout.done_obs is not None:
         count = int(rollout.done_count.item())
 
         if not count:
-            return
+            return None
 
         if count > len(rollout.done_obs):
             raise RuntimeError(
@@ -274,26 +326,14 @@ def evaluate_timeouts(
         indices = rollout.done_flat_idx[:count][is_trunc].long()
 
         if not len(indices):
-            return
+            return None
 
-        observations = rollout.done_obs[:count][is_trunc]
-        values = rollout.timeout_values.flatten()
-
-        for start in range(0, len(indices), args.minibatch_size):
-            stop = min(start + args.minibatch_size, len(indices))
-
-            with autocast(device, args.bf16):
-                result = agent.get_value(observations[start:stop])
-
-            values[indices[start:stop]] = result.to(values.dtype)
-
-        return
+        return indices, rollout.done_obs[:count][is_trunc]
 
     if not rollout.timeout_observations:
-        return
+        return None
 
     actors_per_step = rollout.rewards.shape[1]
-
     indices = torch.cat(
         [
             actors + step * actors_per_step
@@ -303,7 +343,23 @@ def evaluate_timeouts(
         ]
     )
 
-    observations = torch.cat(rollout.timeout_observations)
+    return indices, torch.cat(rollout.timeout_observations)
+
+
+@torch.no_grad()
+def evaluate_timeouts(
+    agent:   Agent,
+    rollout: Rollout,
+    device:  torch.device,
+    args:    Namespace
+) -> None:
+    """Compact once at the rollout boundary and evaluate only true timeouts."""
+    targets = _collect_timeout_targets(rollout)
+
+    if targets is None:
+        return
+
+    indices, observations = targets
     values = rollout.timeout_values.flatten()
 
     for start in range(0, len(indices), args.minibatch_size):
@@ -314,7 +370,8 @@ def evaluate_timeouts(
 
         values[indices[start:stop]] = result.to(values.dtype)
 
-    rollout.clear_timeouts()
+    if rollout.done_obs is None:
+        rollout.clear_timeouts()
 
 
 @torch.no_grad()

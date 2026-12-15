@@ -98,7 +98,6 @@ class Imitation:
 
         self.target = create_target_discriminator(self.discriminator, args)
 
-
     def restore(self, payload: dict[str, Any]) -> None:
         old_window = payload["config"]["discriminator_window_length"]
         new_window = self.args.discriminator_window_length
@@ -234,6 +233,42 @@ class Imitation:
             "imitation_state":         {"experts": self.experts.state_dict()}
         }
 
+    def _evaluate_holdout_model(
+        self,
+        name:  str,
+        model: Discriminator,
+        pairs: torch.Tensor,
+        count: int
+    ) -> dict[str, float]:
+        size = self.args.discriminator_inference_microbatch_size
+        outputs = []
+
+        for batch in pairs.split(size):
+            with autocast(batch.device, self.args.bf16):
+                outputs.append(model(batch).float())
+
+        logits = torch.cat(outputs)
+        generated_logits, expert_logits = logits[:count], logits[count:]
+        metrics: dict[str, float] = {}
+
+        for index, head in enumerate(model.names):
+            prefix = f"gaifo/holdout/{name}/{head}"
+
+            gen = generated_logits[:, index]
+            exp = expert_logits[:, index]
+            gen_acc = (gen < 0).float().mean()
+            exp_acc = (exp >= 0).float().mean()
+
+            metrics[f"{prefix}/generated_accuracy"] = gen_acc.item()
+            metrics[f"{prefix}/expert_accuracy"] = exp_acc.item()
+            metrics[f"{prefix}/balanced_accuracy"] = (
+                (gen_acc + exp_acc) / 2
+            ).item()
+            metrics[f"{prefix}/generated_logit"] = gen.mean().item()
+            metrics[f"{prefix}/expert_logit"] = exp.mean().item()
+
+        return metrics
+
     @torch.no_grad()
     def holdout_metrics(self, rollout: Rollout) -> dict[str, float]:
         if self.holdout is None:
@@ -262,33 +297,8 @@ class Imitation:
             models["target"] = self.target
 
         for name, model in models.items():
-            outputs = []
-            size = self.args.discriminator_inference_microbatch_size
-
-            for batch in pairs.split(size):
-                with autocast(batch.device, self.args.bf16):
-                    outputs.append(model(batch).float())
-
-            logits = torch.cat(outputs)
-            generated_logits, expert_logits = logits[:count], logits[count:]
-            heads = model.names
-
-            for index, head in enumerate(heads):
-                prefix = f"gaifo/holdout/{name}/{head}"
-
-                gen = generated_logits[:, index]
-                exp = expert_logits[:, index]
-                gen_acc = (gen < 0).float().mean()
-                exp_acc = (exp >= 0).float().mean()
-
-                metrics[f"{prefix}/generated_accuracy"] = gen_acc.item()
-                metrics[f"{prefix}/expert_accuracy"] = exp_acc.item()
-
-                metrics[f"{prefix}/balanced_accuracy"] = (
-                    (gen_acc + exp_acc) / 2
-                ).item()
-
-                metrics[f"{prefix}/generated_logit"] = gen.mean().item()
-                metrics[f"{prefix}/expert_logit"] = exp.mean().item()
+            metrics.update(
+                self._evaluate_holdout_model(name, model, pairs, count)
+            )
 
         return metrics

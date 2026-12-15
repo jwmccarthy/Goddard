@@ -21,6 +21,25 @@ def _cache_directory() -> Path:
     return base / "goddard" / "training-replays"
 
 
+def _digest_path_stats(digest: Any, path: Path) -> None:
+    sidecars = (
+        path,
+        path.with_suffix(".json"),
+        path.with_suffix(".quality.npz")
+    )
+
+    for item in sidecars:
+        digest.update(str(item.absolute()).encode())
+
+        try:
+            info = item.stat()
+        except FileNotFoundError:
+            continue
+
+        entry = f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+        digest.update(entry.encode())
+
+
 class ReplayTensorCache:
     """Disk cache keyed by input file stats, recipe parameters and code."""
 
@@ -41,20 +60,7 @@ class ReplayTensorCache:
             digest.update(source.read_bytes())
 
         for path in paths:
-            for item in (
-                path,
-                path.with_suffix(".json"),
-                path.with_suffix(".quality.npz")
-            ):
-                digest.update(str(item.absolute()).encode())
-
-                try:
-                    info = item.stat()
-                except FileNotFoundError:
-                    continue
-
-                entry = f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
-                digest.update(entry.encode())
+            _digest_path_stats(digest, path)
 
         self.path = _cache_directory() / f"{kind}-{digest.hexdigest()}.pt"
 

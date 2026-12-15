@@ -32,6 +32,39 @@ def mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.mm(a, b, out_dtype=torch.float32)
 
 
+def _sync_group_lr(
+    group:      dict,
+    device:     torch.device,
+    lr_tensors: list[torch.Tensor],
+    index:      int
+) -> None:
+    lr = group["lr"]
+    group["capturable"] = True
+
+    if index >= len(lr_tensors):
+        rate = (
+            lr.to(device)
+            if torch.is_tensor(lr)
+            else torch.tensor(float(lr), device=device)
+        )
+        group["lr"] = rate
+        lr_tensors.append(rate)
+
+        return
+
+    rate = lr_tensors[index]
+
+    if lr is rate:
+        return
+
+    if torch.is_tensor(lr):
+        rate.copy_(lr)
+    else:
+        rate.fill_(float(lr))
+
+    group["lr"] = rate
+
+
 def prepare_capturable_optimizer(
     optimizer:  torch.optim.Optimizer,
     params:     Iterable[torch.Tensor],
@@ -39,42 +72,28 @@ def prepare_capturable_optimizer(
     lr_tensors: list[torch.Tensor]
 ) -> None:
     """Bind capturable tensor LRs, static grad buffers, and initialized Adam state."""
-    if not lr_tensors:
-        for group in optimizer.param_groups:
-            lr = group["lr"]
-            rate = (
-                lr.to(device)
-                if torch.is_tensor(lr)
-                else torch.tensor(float(lr), device=device)
-            )
-            group["lr"] = rate
-            group["capturable"] = True
-            lr_tensors.append(rate)
-    else:
-        for group, rate in zip(optimizer.param_groups, lr_tensors):
-            lr = group["lr"]
-            if lr is not rate:
-                if torch.is_tensor(lr):
-                    rate.copy_(lr)
-                else:
-                    rate.fill_(float(lr))
-                group["lr"] = rate
-            group["capturable"] = True
+    for index, group in enumerate(optimizer.param_groups):
+        _sync_group_lr(group, device, lr_tensors, index)
 
     param_list = list(params)
     need_init = any(p not in optimizer.state for p in param_list)
-    for p in param_list:
-        if p.grad is None:
-            p.grad = torch.zeros_like(p)
 
-    if need_init:
-        for p in param_list:
-            p.grad.zero_()
-        optimizer.found_inf = torch.ones((), device=device, dtype=torch.float32)
-        try:
-            optimizer.step()
-        finally:
-            del optimizer.found_inf
+    for param in param_list:
+        if param.grad is None:
+            param.grad = torch.zeros_like(param)
+
+    if not need_init:
+        return
+
+    for param in param_list:
+        param.grad.zero_()
+
+    optimizer.found_inf = torch.ones((), device=device, dtype=torch.float32)
+
+    try:
+        optimizer.step()
+    finally:
+        del optimizer.found_inf
 
 
 def capture_cuda_graph(
@@ -89,9 +108,11 @@ def capture_cuda_graph(
     run_warmup = capture_fn if warmup_fn is None else warmup_fn
     stream = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream(device))
+
     with torch.cuda.stream(stream):
         for _ in range(warmup_iters):
             run_warmup()
+
     torch.cuda.current_stream(device).wait_stream(stream)
     torch.cuda.synchronize(device)
 
@@ -99,8 +120,10 @@ def capture_cuda_graph(
         before_graph()
 
     graph = torch.cuda.CUDAGraph()
+
     with torch.cuda.graph(graph, stream=stream):
         capture_fn()
+
     torch.cuda.synchronize(device)
 
     return graph
@@ -111,6 +134,7 @@ def uniform4(seed, offset):
     """Four open-interval (0, 1) float32 uniforms from Philox randint4x."""
     r0, r1, r2, r3 = tl.randint4x(seed, offset)
     inv = 2.3283064365386963e-10
+
     return (
         (r0.to(tl.uint32).to(tl.float32) + 0.5) * inv,
         (r1.to(tl.uint32).to(tl.float32) + 0.5) * inv,
@@ -156,6 +180,7 @@ def _capture_done_obs_kernel(
     offs = tl.arange(0, BLOCK_D)
     mask = offs < obs_dim
     vals = tl.load(final_obs_ptr + actor * final_stride + offs, mask=mask)
+
     tl.store(
         done_obs_ptr + slot * obs_dim + offs,
         vals.to(done_obs_ptr.dtype.element_ty),
@@ -176,6 +201,7 @@ def capture_done_obs(
 ) -> None:
     """Append terminal/truncated observations without host-device sync."""
     agents, obs_dim = final_obs.shape
+
     _capture_done_obs_kernel[(agents,)](
         final_obs,
         done,
@@ -241,6 +267,7 @@ def _gather_rollout_windows_kernel(
     for w in tl.static_range(WINDOW - 1):
         frame_step = first + w * stride
         crossed = tl.load(reset_counts_ptr + frame_step * agents + actor) != end_count
+
         if crossed:
             vals = nan_val
         elif frame_step < prefix_len:
@@ -249,9 +276,11 @@ def _gather_rollout_windows_kernel(
         else:
             base = (frame_step - prefix_len) * obs_step_stride + actor * obs_actor_stride
             vals = tl.load(obs_ptr + base + offs, mask=mask).to(tl.float32)
+
         tl.store(out_ptr + (row * WINDOW + w) * SCENE + offs, vals, mask=mask)
 
     slot = tl.load(done_slot_ptr + flat)
+
     if slot >= 0:
         base = slot.to(tl.int64) * done_obs_stride
         succ = tl.load(done_obs_ptr + base + offs, mask=mask).to(tl.float32)
@@ -283,10 +312,12 @@ def gather_rollout_windows(
         dtype=torch.float32,
         device=observations.device
     )
+
     if not n_items:
         return out
 
     steps, agents, _ = observations.shape
+
     _gather_rollout_windows_kernel[(n_items,)](
         prefix,
         observations,
@@ -351,6 +382,7 @@ def _record_diagnostics_kernel(
     score_delta = tl.load(score_delta_ptr + sims, mask=mask_s, other=0)
 
     any_touch = tl.zeros([BLOCK_S], dtype=tl.int1)
+
     for c in tl.static_range(N_CARS):
         any_touch |= tl.load(touches_ptr + sims * N_CARS + c, mask=mask_s, other=0) != 0
 
@@ -360,6 +392,7 @@ def _record_diagnostics_kernel(
 
     complete = tl.zeros([BLOCK_S], dtype=tl.int1)
     clear = tl.zeros([BLOCK_S], dtype=tl.int1)
+
     if FIXED_WINDOWS:
         wt = tl.load(window_ticks_ptr + sims, mask=mask_s, other=0) + frameskip
         complete = wt == _TOUCH_WINDOW_TICKS
@@ -382,6 +415,7 @@ def _record_diagnostics_kernel(
             prev_wt = tl.load(window_touches_ptr + actor, mask=mask_s, other=0) != 0
             cur_wt = prev_wt | t_c
             contacted = cur_wt & complete
+
             tl.store(
                 window_touches_ptr + actor,
                 tl.where(clear, 0, cur_wt).to(tl.uint8),
@@ -422,27 +456,29 @@ def _record_diagnostics_kernel(
         (tl.sum((mask_s & is_timeout).to(tl.int32), axis=0) * N_CARS).to(tl.float32)
     )
 
-    if FIXED_WINDOWS:
-        tl.atomic_add(
-            counts_ptr + _COUNT_TOUCHES,
-            tl.sum(tl.where(mask_s, n_touches, 0), axis=0).to(tl.float32)
-        )
-        tl.atomic_add(
-            counts_ptr + _COUNT_AERIAL,
-            tl.sum(tl.where(mask_s, n_aerial, 0), axis=0).to(tl.float32)
-        )
-        tl.atomic_add(
-            counts_ptr + _COUNT_TOUCH_WINDOWS,
-            (tl.sum((mask_s & complete).to(tl.int32), axis=0) * N_CARS).to(tl.float32)
-        )
-        tl.atomic_add(
-            counts_ptr + _COUNT_LOW_AERIAL,
-            tl.sum(tl.where(mask_s, n_low, 0), axis=0).to(tl.float32)
-        )
-        tl.atomic_add(
-            counts_ptr + _COUNT_HIGH_AERIAL,
-            tl.sum(tl.where(mask_s, n_high, 0), axis=0).to(tl.float32)
-        )
+    if not FIXED_WINDOWS:
+        return
+
+    tl.atomic_add(
+        counts_ptr + _COUNT_TOUCHES,
+        tl.sum(tl.where(mask_s, n_touches, 0), axis=0).to(tl.float32)
+    )
+    tl.atomic_add(
+        counts_ptr + _COUNT_AERIAL,
+        tl.sum(tl.where(mask_s, n_aerial, 0), axis=0).to(tl.float32)
+    )
+    tl.atomic_add(
+        counts_ptr + _COUNT_TOUCH_WINDOWS,
+        (tl.sum((mask_s & complete).to(tl.int32), axis=0) * N_CARS).to(tl.float32)
+    )
+    tl.atomic_add(
+        counts_ptr + _COUNT_LOW_AERIAL,
+        tl.sum(tl.where(mask_s, n_low, 0), axis=0).to(tl.float32)
+    )
+    tl.atomic_add(
+        counts_ptr + _COUNT_HIGH_AERIAL,
+        tl.sum(tl.where(mask_s, n_high, 0), axis=0).to(tl.float32)
+    )
 
 
 def record_diagnostics_fused(
@@ -467,6 +503,7 @@ def record_diagnostics_fused(
     """Single-kernel gameplay diagnostic accumulator on CUDA."""
     n_sim, n_cars = touches.shape
     block_s = 256
+
     _record_diagnostics_kernel[(triton.cdiv(n_sim, block_s),)](
         touches,
         next_observation,

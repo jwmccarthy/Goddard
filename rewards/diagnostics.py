@@ -26,9 +26,11 @@ class GameplayDiagnostics:
         self.n_cars = n_cars
         self.frameskip = frameskip
         self.no_touch_timeout_steps = no_touch_timeout_steps
+
         self._z_index = int(carl.OBS_BALL + carl.OBS_POS + 2)
         self._ground_index = int(carl.OBS_EGO_ON_GROUND_INDEX)
         self._z_scale = float(carl.OBS_POSITION_SCALE[2])
+
         self.reward = GoddardReward(n_sim, n_cars, device) if shaping else None
         self.touch_steps = torch.zeros(n_sim, dtype=torch.long, device=device)
         self.fixed_touch_windows = frameskip in (1, 2, 4, 8)
@@ -50,6 +52,7 @@ class GameplayDiagnostics:
             "episodes",
             "timeouts"
         )
+
         self._counts_vec = torch.zeros(len(count_names), device=device)
         self.counts = {
             name: self._counts_vec[index]
@@ -121,9 +124,11 @@ class GameplayDiagnostics:
             -1, self.n_cars, final_observation.shape[-1]
         )
         sim_done = done[:, None]
+
         car_z = torch.where(
             sim_done, final[..., self._z_index], obs[..., self._z_index]
         ) * self._z_scale
+
         car_on_ground = (
             torch.where(
                 sim_done,
@@ -132,6 +137,7 @@ class GameplayDiagnostics:
             )
             > 0.5
         )
+
         self.record_step(
             touches, car_z, car_on_ground, score_delta,
             done, truncated, team_sign

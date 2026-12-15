@@ -18,6 +18,7 @@ from replays.dataset import (
 )
 
 PRE_GOAL_MARGIN_SECONDS = 0.5
+_NEGATED_XY_COLS = (0, 1, 3, 4, 6, 7, 9, 10, 12, 13)
 
 
 def replay_key(path: Path) -> tuple[Path, tuple[str, ...]]:
@@ -56,6 +57,29 @@ def valid_car_rotations(scenes: np.ndarray, n_cars: int) -> bool:
     return bool(forward_valid and right_valid)
 
 
+def _match_counterpart_internals(
+    other:     np.ndarray,
+    cars:      np.ndarray,
+    team_size: int,
+    start:     int,
+    internal:  np.ndarray,
+    known:     np.ndarray
+) -> None:
+    count = len(cars)
+    ego = other[:count, layout.BALL_SIZE : layout.BALL_SIZE + layout.CAR_SIZE]
+    other_internal = other[:count, start : start + layout.INTERNAL_SIZE]
+
+    for actor in range(1, team_size * 2):
+        expected = cars[:, actor].copy()
+
+        if actor >= team_size:
+            expected[:, _NEGATED_XY_COLS] *= -1
+
+        matches = np.isclose(expected, ego, rtol=1e-4, atol=1e-4).all(-1)
+        internal[matches, actor] = other_internal[matches]
+        known[matches, actor] = True
+
+
 def replay_internal_states(
     rows:         np.ndarray,
     scenes:       np.ndarray,
@@ -63,16 +87,14 @@ def replay_internal_states(
     counterparts: list[Path]
 ) -> tuple[np.ndarray, np.ndarray]:
     n_cars = team_size * 2
-
     cars = scenes[:, layout.BALL_SIZE :].reshape(
         len(scenes), n_cars, layout.CAR_SIZE
     )
 
-    shape = (len(scenes), n_cars, layout.INTERNAL_SIZE)
-    internal = np.zeros(shape, dtype=np.float32)
-
+    internal = np.zeros(
+        (len(scenes), n_cars, layout.INTERNAL_SIZE), dtype=np.float32
+    )
     known = np.zeros((len(scenes), n_cars), dtype=bool)
-
     start = layout.team_observation_size(team_size)
 
     for scene_field, internal_field in ((16, 0), (19, 7), (18, 8), (20, 17)):
@@ -87,21 +109,9 @@ def replay_internal_states(
         if other.shape != rows.shape:
             continue
 
-        ego = other[:len(scenes), layout.BALL_SIZE : layout.BALL_SIZE + layout.CAR_SIZE]
-
-        for actor in range(1, n_cars):
-            expected = cars[:, actor].copy()
-
-            if actor >= team_size:
-                for field in (0, 3, 6, 9, 12):
-                    expected[:, field : field + 2] *= -1
-
-            matches = np.isclose(expected, ego, rtol=1e-4, atol=1e-4).all(-1)
-
-            other_internal = other[:len(scenes), start : start + layout.INTERNAL_SIZE]
-
-            internal[matches, actor] = other_internal[matches]
-            known[matches, actor] = True
+        _match_counterpart_internals(
+            other, cars, team_size, start, internal, known
+        )
 
     return (internal, known)
 
@@ -247,6 +257,87 @@ class ReplayResetSampler:
         )
 
 
+def _reset_cache(
+    paths:      list[Path],
+    team_size:  int,
+    max_states: int,
+    seed:       int
+) -> ReplayTensorCache:
+    root = Path(__file__).resolve().parent.parent
+    sources = tuple(
+        root / name
+        for name in (
+            "training/replay_resets.py",
+            "replays/layout.py",
+            "replays/dataset.py"
+        )
+    )
+    recipe = {
+        "team_size":  team_size,
+        "max_states": max_states,
+        "seed":       seed
+    }
+
+    return ReplayTensorCache("resets", paths, recipe, sources)
+
+
+def _sample_reset_reservoir(
+    paths:      list[Path],
+    team_size:  int,
+    n_cars:     int,
+    scene_size: int,
+    max_states: int,
+    seed:       int
+) -> tuple[int, np.ndarray, np.ndarray]:
+    groups: dict[tuple[Path, tuple[str, ...]], list[Path]] = {}
+
+    for path in paths:
+        groups.setdefault(replay_key(path), []).append(path)
+
+    rng = np.random.default_rng(seed)
+    frames = np.empty((max_states, scene_size), dtype=np.float32)
+    internals = np.empty(
+        (max_states, n_cars, layout.INTERNAL_SIZE), dtype=np.float32
+    )
+    size, seen = 0, 0
+
+    for path in paths:
+        rows = np.load(path, mmap_mode="r", allow_pickle=False)
+        scene = np.array(rows[:, :scene_size], dtype=np.float32)
+        counterparts = [
+            other for other in groups[replay_key(path)] if other != path
+        ]
+
+        internal, _ = replay_internal_states(
+            rows, scene, team_size, counterparts
+        )
+        eligible = replay_eligibility(path, rows, scene, internal, n_cars)
+        candidates = np.flatnonzero(eligible)
+        count = len(candidates)
+
+        if not count:
+            continue
+
+        next_size = min(max_states, seen + count)
+        take = int(rng.hypergeometric(count, seen, next_size))
+
+        if take:
+            # Retain a uniform subset of the previous reservoir, overwrite
+            # its discarded slots, and append only until the bank is full.
+            replace = size - (next_size - take)
+            retained = rng.choice(size, replace, replace=False)
+            appended = np.arange(size, next_size)
+            slots = np.concatenate((retained, appended))
+
+            indices = rng.choice(candidates, take, replace=False)
+            frames[slots] = scene[indices]
+            internals[slots] = internal[indices]
+
+        size, seen = next_size, seen + count
+
+    return seen, frames[:size], internals[:size]
+
+
 class ReplayResetDataset:
     """Uniform bounded reservoir of eligible rows; source files are read-only."""
 
@@ -266,101 +357,31 @@ class ReplayResetDataset:
         storage = torch.device("cpu") if host_storage else torch.device(device)
 
         _, paths = replay_paths(directory, team_size)
+        store = (
+            _reset_cache(paths, team_size, max_states, seed) if cache else None
+        )
+        data = store.load() if store is not None else None
 
-        store = None
-
-        if cache:
-            root = Path(__file__).resolve().parent.parent
-            sources = tuple(
-                root / name
-                for name in (
-                    "training/replay_resets.py",
-                    "replays/layout.py",
-                    "replays/dataset.py"
-                )
+        if data is None:
+            seen, frames, internals = _sample_reset_reservoir(
+                paths, team_size, self.n_cars, scene_size, max_states, seed
             )
-            recipe = {
-                "team_size":  team_size,
-                "max_states": max_states,
-                "seed":       seed
+
+            if not len(frames):
+                raise ValueError(
+                    f"no eligible replay reset states in {directory.resolve()}"
+                )
+
+            data = {
+                "eligible_states": seen,
+                "frames":          torch.from_numpy(frames),
+                "internal_states": torch.from_numpy(internals)
             }
 
-            store = ReplayTensorCache("resets", paths, recipe, sources)
-            data = store.load()
+            if store is not None:
+                store.save(data)
 
-            if data is not None:
-                self.eligible_states = data["eligible_states"]
-                self.frames = data["frames"].to(storage)
-                self.internal_states = data["internal_states"].to(storage)
-
-                return
-
-        groups = {}
-
-        for path in paths:
-            groups.setdefault(replay_key(path), []).append(path)
-
-        rng = np.random.default_rng(seed)
-        frames = np.empty((max_states, scene_size), dtype=np.float32)
-
-        internal_shape = (max_states, self.n_cars, layout.INTERNAL_SIZE)
-        internals = np.empty(internal_shape, dtype=np.float32)
-
-        size, seen = 0, 0
-
-        for path in paths:
-            rows = np.load(path, mmap_mode="r", allow_pickle=False)
-
-            scene = np.array(rows[:, :scene_size], dtype=np.float32)
-            counterparts = [other for other in groups[replay_key(path)] if other != path]
-
-            internal, _ = replay_internal_states(
-                rows,
-                scene,
-                team_size,
-                counterparts
-            )
-
-            eligible = replay_eligibility(path, rows, scene, internal, self.n_cars)
-
-            candidates = np.flatnonzero(eligible)
-            count = len(candidates)
-
-            if not count:
-                continue
-
-            next_size = min(max_states, seen + count)
-            take = int(rng.hypergeometric(count, seen, next_size))
-
-            if take:
-                # Retain a uniform subset of the previous reservoir, overwrite
-                # its discarded slots, and append only until the bank is full.
-                replace = size - (next_size - take)
-                retained = rng.choice(size, replace, replace=False)
-                appended = np.arange(size, next_size)
-                slots = np.concatenate((retained, appended))
-
-                indices = rng.choice(candidates, take, replace=False)
-
-                frames[slots] = scene[indices]
-                internals[slots] = internal[indices]
-
-            size, seen = next_size, seen + count
-
-        if not size:
-            raise ValueError(f"no eligible replay reset states in {directory.resolve()}")
-
-        self.eligible_states = seen
-
-        data = {
-            "eligible_states": seen,
-            "frames":          torch.from_numpy(frames[:size]),
-            "internal_states": torch.from_numpy(internals[:size])
-        }
-
-        if store is not None:
-            store.save(data)
-
+        self.eligible_states = data["eligible_states"]
         self.frames = data["frames"].to(storage)
         self.internal_states = data["internal_states"].to(storage)
 
@@ -399,34 +420,39 @@ class ReplayResetProvider:
             self._bank_rng = np.random.default_rng(seed + 104729)
             self._populate_bank()
 
-    @torch.no_grad()
-    def _populate_bank(self) -> None:
+    def _select_bank_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
         total = len(self.dataset.frames)
 
         if self._bank_size >= total:
-            scene = self.dataset.frames.to(self.device, non_blocking=True)
-            internal = self.dataset.internal_states.to(
-                self.device, non_blocking=True
-            )
-        else:
-            assert self._bank_rng is not None
-            choice = torch.from_numpy(
-                self._bank_rng.integers(0, total, size=self._bank_size)
-            )
-            src = self.dataset.frames.device
-            if src.type == "cuda":
-                choice = choice.to(src)
-            scene = self.dataset.frames[choice].to(
-                self.device, non_blocking=True
-            )
-            internal = self.dataset.internal_states[choice].to(
-                self.device, non_blocking=True
+            return (
+                self.dataset.frames.to(self.device, non_blocking=True),
+                self.dataset.internal_states.to(self.device, non_blocking=True)
             )
 
+        assert self._bank_rng is not None
+        choice = torch.from_numpy(
+            self._bank_rng.integers(0, total, size=self._bank_size)
+        )
+        src = self.dataset.frames.device
+
+        if src.type == "cuda":
+            choice = choice.to(src)
+
+        return (
+            self.dataset.frames[choice].to(self.device, non_blocking=True),
+            self.dataset.internal_states[choice].to(
+                self.device, non_blocking=True
+            )
+        )
+
+    @torch.no_grad()
+    def _populate_bank(self) -> None:
+        scene, internal = self._select_bank_tensors()
         n_cars = self.dataset.n_cars
         cars_raw = scene[:, layout.BALL_SIZE :].reshape(
             -1, n_cars, layout.CAR_SIZE
         )
+
         typed = CARLResetState(
             simulation_indices=None,
             reset_mask=None,
@@ -435,6 +461,7 @@ class ReplayResetProvider:
             car_internal_state=internal,
             normalized=True
         )
+
         ball, cars = typed.physical()
         rotation = _forward_up_to_quat(
             cars.forward, cars.up, validate=False
@@ -502,14 +529,19 @@ class ReplayResetProvider:
             normalized=True
         )
 
+    def _maybe_refill_bank(self) -> None:
+        if self._bank is None or self._bank_size >= len(self.dataset.frames):
+            return
+
+        self._rollouts += 1
+
+        if self._rollouts % self._refill_every == 0:
+            self._populate_bank()
+
     def diagnostic_metrics(self) -> dict[str, float]:
         selected, total = self.counts.cpu().tolist()
         self.counts.zero_()
-
-        if self._bank is not None and self._bank_size < len(self.dataset.frames):
-            self._rollouts += 1
-            if self._rollouts % self._refill_every == 0:
-                self._populate_bank()
+        self._maybe_refill_bank()
 
         if not total:
             return {}

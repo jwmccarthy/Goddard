@@ -53,16 +53,20 @@ def infer_goal_outcome(path: Path) -> str | None:
         return "scored" if pos[1] > 0 else "conceded"
 
     # Within ~1-2 replay frames (<=0.15s) of crossing the goal trigger line.
-    if pos[1] * vel[1] > 0 and abs(vel[1]) > 100.0:
-        target_y = GOAL_TRIGGER_Y if pos[1] > 0 else -GOAL_TRIGGER_Y
-        dt = (target_y - pos[1]) / vel[1]
+    if pos[1] * vel[1] <= 0 or abs(vel[1]) <= 100.0:
+        return None
 
-        if 0.0 <= dt <= 0.15:
-            ex = pos[0] + vel[0] * dt
-            ez = pos[2] + vel[2] * dt - 0.5 * GRAVITY * dt * dt
+    target_y = GOAL_TRIGGER_Y if pos[1] > 0 else -GOAL_TRIGGER_Y
+    dt = (target_y - pos[1]) / vel[1]
 
-            if abs(ex) < GOAL_MOUTH_X and -50.0 <= ez < GOAL_MOUTH_Z:
-                return "scored" if pos[1] > 0 else "conceded"
+    if not 0.0 <= dt <= 0.15:
+        return None
+
+    ex = pos[0] + vel[0] * dt
+    ez = pos[2] + vel[2] * dt - 0.5 * GRAVITY * dt * dt
+
+    if abs(ex) < GOAL_MOUTH_X and -50.0 <= ez < GOAL_MOUTH_Z:
+        return "scored" if pos[1] > 0 else "conceded"
 
     return None
 

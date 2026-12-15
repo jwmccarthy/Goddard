@@ -187,21 +187,22 @@ class TransitionPairs:
     def carry_history(self) -> None:
         self.frames = self.reset_counts = None
 
-        if self.started and len(self.prefix):
-            if len(self.prefix) <= len(self.scenes):
-                self.prefix.copy_(self.scenes[-len(self.prefix) :])
-                self.prefix_dones.copy_(self.dones[-len(self.prefix) :])
-            else:
-                history = torch.cat((self.prefix, self.scenes))
-                self.prefix.copy_(history[-len(self.prefix) :])
+        if not self.started or not len(self.prefix):
+            self.started = True
 
-                self.prefix_dones.copy_(
-                    torch.cat((self.prefix_dones, self.dones))[
-                        -len(self.prefix) :
-                    ]
-                )
+            return
 
-        self.started = True
+        if len(self.prefix) <= len(self.scenes):
+            self.prefix.copy_(self.scenes[-len(self.prefix) :])
+            self.prefix_dones.copy_(self.dones[-len(self.prefix) :])
+
+            return
+
+        history = torch.cat((self.prefix, self.scenes))
+        self.prefix.copy_(history[-len(self.prefix) :])
+        self.prefix_dones.copy_(
+            torch.cat((self.prefix_dones, self.dones))[-len(self.prefix) :]
+        )
 
     def record_meta(
         self,
@@ -253,6 +254,78 @@ class TransitionPairs:
 
         return self.reset_counts
 
+    def _demo_history_rollout(
+        self,
+        demo_cols: list[int],
+        steps:     int,
+        agents:    int
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
+        assert self._rollout is not None
+        assert self.last_scene is not None
+        assert self._rollout.done_obs is not None
+        assert self._rollout.done_slot is not None
+
+        obs = self._rollout.observations
+        hist_demo = torch.cat(
+            (self.prefix[:, :, demo_cols] > 0.5, obs[:, :, demo_cols] > 0.5),
+            0
+        )
+        hist_valid = torch.cat(
+            (~torch.isnan(self.prefix[:, :, 0]), ~torch.isnan(obs[:, :, 0])),
+            0
+        )
+        next_demo = torch.cat(
+            (
+                obs[1:, :, demo_cols] > 0.5,
+                self.last_scene[None, :, demo_cols] > 0.5
+            ),
+            0
+        )
+
+        slot = self._rollout.done_slot.view(steps, agents)
+        done_demo = (
+            self._rollout.done_obs[slot.clamp_min(0)][..., demo_cols] > 0.5
+        )
+        succ_demo = torch.where((slot >= 0)[..., None], done_demo, next_demo)
+        succ_valid = torch.ones(
+            (steps, agents), dtype=torch.bool, device=obs.device
+        )
+
+        return (
+            hist_demo,
+            hist_valid,
+            succ_demo,
+            succ_valid,
+            self.ensure_reset_counts()
+        )
+
+    def _demo_history_buffered(
+        self,
+        demo_cols: list[int]
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
+        assert self.successors is not None
+
+        if self.frames is None:
+            self.frames = torch.cat((self.prefix, self.scenes))
+            boundaries = torch.cat((self.prefix_dones, self.dones))
+            self.reset_counts = F.pad(
+                boundaries.long().cumsum(0), (0, 0, 1, 0)
+            )
+
+        assert self.reset_counts is not None
+
+        return (
+            self.frames[:, :, demo_cols] > 0.5,
+            ~torch.isnan(self.frames[:, :, 0]),
+            self.successors[:, :, demo_cols] > 0.5,
+            ~torch.isnan(self.successors[:, :, 0]),
+            self.reset_counts
+        )
+
     def demo_transitions(self) -> torch.Tensor:
         """Per-(step, actor) mask of windows crossing any car's demo boundary."""
         steps, agents = self.dones.shape
@@ -261,43 +334,13 @@ class TransitionPairs:
         ]
 
         if self.rollout_backed:
-            assert self._rollout is not None
-            assert self.last_scene is not None
-            assert self._rollout.done_obs is not None
-            assert self._rollout.done_slot is not None
-            obs = self._rollout.observations
-            hist_demo = torch.cat(
-                (self.prefix[:, :, demo_cols] > 0.5, obs[:, :, demo_cols] > 0.5),
-                0
+            hist_demo, hist_valid, succ_demo, succ_valid, reset_counts = (
+                self._demo_history_rollout(demo_cols, steps, agents)
             )
-            hist_valid = torch.cat(
-                (~torch.isnan(self.prefix[:, :, 0]), ~torch.isnan(obs[:, :, 0])),
-                0
-            )
-            next_demo = torch.cat(
-                (obs[1:, :, demo_cols] > 0.5, self.last_scene[None, :, demo_cols] > 0.5),
-                0
-            )
-            slot = self._rollout.done_slot.view(steps, agents)
-            has_done = slot >= 0
-            done_demo = self._rollout.done_obs[slot.clamp_min(0)][..., demo_cols] > 0.5
-            succ_demo = torch.where(has_done[..., None], done_demo, next_demo)
-            succ_valid = torch.ones((steps, agents), dtype=torch.bool, device=obs.device)
-            reset_counts = self.ensure_reset_counts()
         else:
-            assert self.successors is not None
-            if self.frames is None:
-                self.frames = torch.cat((self.prefix, self.scenes))
-                boundaries = torch.cat((self.prefix_dones, self.dones))
-                self.reset_counts = F.pad(
-                    boundaries.long().cumsum(0), (0, 0, 1, 0)
-                )
-            assert self.reset_counts is not None
-            hist_demo = self.frames[:, :, demo_cols] > 0.5
-            hist_valid = ~torch.isnan(self.frames[:, :, 0])
-            succ_demo = self.successors[:, :, demo_cols] > 0.5
-            succ_valid = ~torch.isnan(self.successors[:, :, 0])
-            reset_counts = self.reset_counts
+            hist_demo, hist_valid, succ_demo, succ_valid, reset_counts = (
+                self._demo_history_buffered(demo_cols)
+            )
 
         first_idx = torch.arange(steps, device=hist_demo.device)
         end_count = reset_counts[first_idx + self.span - 1]
@@ -602,6 +645,7 @@ def score_imitation_rewards(
 ) -> dict[str, float]:
     """Accumulate discriminator imitation rewards, zero-centering, and metrics."""
     rewards = rollout.rewards.flatten()
+
     if args.gameplay_reward_weight:
         rewards.mul_(args.gameplay_reward_weight)
     else:
@@ -631,10 +675,11 @@ def score_imitation_rewards(
 
         logits = eval_logits(generated)
         values, over_cap = score_discriminator_logits(logits, args)
-
         live = ~terminated[start:stop]
+
         if getattr(scenes, "mask_demo_transitions", False):
             live = live & ~demo_transition_mask(generated, n_cars)
+
         if live_all is not None:
             live_all[start:stop] = live
             live_count += live.sum()
@@ -693,8 +738,10 @@ def imitation_rewards(
 
     def eval_logits(generated: torch.Tensor) -> torch.Tensor:
         pairs = noise(generated, n_cars, motion, angular, boost)
+
         with autocast(device, args.bf16):
             torch.compiler.cudagraph_mark_step_begin()
+
             return reward_model(pairs)
 
     return score_imitation_rewards(scenes, rollout, args, eval_logits)

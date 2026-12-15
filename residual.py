@@ -22,6 +22,36 @@ BASE_POLICY_FIELDS = (
 )
 
 
+def _resume_residual_arguments(
+    parser: argparse.ArgumentParser,
+    args:   argparse.Namespace
+) -> argparse.Namespace:
+    payload = read_checkpoint(args.resume)
+    previous = payload["config"]
+
+    if payload["algorithm"] != "residual":
+        parser.error("use --base-checkpoint to start from a GAIfO policy")
+
+    args = resume_arguments(parser, previous)
+
+    check_unchanged(
+        parser,
+        args,
+        previous,
+        (
+            *BASE_POLICY_FIELDS,
+            "residual_hidden_size",
+            "residual_layers",
+            "residual_scale"
+        )
+    )
+
+    if args.team_size != previous["team_size"]:
+        parser.error("team size differs from the resumed checkpoint")
+
+    return args
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="RESIDUAL for CARL",
@@ -33,31 +63,10 @@ def parse_arguments() -> argparse.Namespace:
 
     args = parser.parse_args()
 
-    if not args.resume:
-        args = residual_base_defaults(parser, args)
+    if args.resume:
+        args = _resume_residual_arguments(parser, args)
     else:
-        payload = read_checkpoint(args.resume)
-        previous = payload["config"]
-
-        if payload["algorithm"] != "residual":
-            parser.error("use --base-checkpoint to start from a GAIfO policy")
-
-        args = resume_arguments(parser, previous)
-
-        check_unchanged(
-            parser,
-            args,
-            previous,
-            (
-                *BASE_POLICY_FIELDS,
-                "residual_hidden_size",
-                "residual_layers",
-                "residual_scale"
-            )
-        )
-
-        if args.team_size != previous["team_size"]:
-            parser.error("team size differs from the resumed checkpoint")
+        args = residual_base_defaults(parser, args)
 
     resolve_ppo_arguments(parser, args)
     validate_residual_arguments(parser, args)

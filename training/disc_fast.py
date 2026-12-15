@@ -74,6 +74,7 @@ def _box_muller_4(seed, offset):
     ang0 = 6.283185307179586 * u1
     rad1 = tl.sqrt(-2.0 * tl.log(u2))
     ang1 = 6.283185307179586 * u3
+
     return (
         rad0 * tl.cos(ang0),
         rad0 * tl.sin(ang0),
@@ -87,6 +88,7 @@ def _rodrigues_pair(fx, fy, fz, ux, uy, uz, ax, ay, az, angle):
     nrm = tl.sqrt(ax * ax + ay * ay + az * az)
     inv = tl.where(nrm > 1e-12, 1.0 / nrm, 0.0)
     kx, ky, kz = ax * inv, ay * inv, az * inv
+
     c = tl.cos(angle)
     s = tl.sin(angle)
     omc = 1.0 - c
@@ -100,6 +102,7 @@ def _rodrigues_pair(fx, fy, fz, ux, uy, uz, ax, ay, az, angle):
     rux = ux * c + (ky * uz - kz * uy) * s + kx * du * omc
     ruy = uy * c + (kz * ux - kx * uz) * s + ky * du * omc
     ruz = uz * c + (kx * uy - ky * ux) * s + kz * du * omc
+
     return rfx, rfy, rfz, rux, ruy, ruz
 
 
@@ -309,6 +312,7 @@ def _streaming_scene_encoder_duel_kernel(
         bx, by, bz = _load_vec3(in_ptr, base + 0, rmask)
         bvx, bvy, bvz = _load_vec3(in_ptr, base + 3, rmask)
         is_pad = bx != bx
+
         if HAS_PAD_OVERRIDE:
             ov_row = (
                 (rows // chunk_half) * (2 * chunk_half) + (rows % chunk_half)
@@ -319,12 +323,14 @@ def _streaming_scene_encoder_duel_kernel(
                 pad_override_ptr + ov_row * W + f, mask=rmask, other=0
             ).to(tl.int1)
             is_pad = is_pad | ov
+
         live = ~is_pad
 
         (
             c0x, c0y, c0z, c0vx, c0vy, c0vz,
             c0fx, c0fy, c0fz, c0ux, c0uy, c0uz, c0bst, c0demo
         ) = _load_car_fields(in_ptr, base + 9, live, rmask)
+
         (
             c1x, c1y, c1z, c1vx, c1vy, c1vz,
             c1fx, c1fy, c1fz, c1ux, c1uy, c1uz, c1bst, c1demo
@@ -353,6 +359,7 @@ def _streaming_scene_encoder_duel_kernel(
                 c0_avail, seed, rng_base + 2,
                 motion_scale, angular_scale, boost_scale
             )
+
             (
                 c1x, c1y, c1z, c1vx, c1vy, c1vz,
                 c1fx, c1fy, c1fz, c1ux, c1uy, c1uz, c1bst
@@ -390,6 +397,7 @@ def _streaming_scene_encoder_duel_kernel(
             c0fx, c0fy, c0fz, c0ux, c0uy, c0uz, c0bst,
             c0_avail, DO_BOOST
         )
+
         (
             c1x, c1y, c1z, c1vx, c1vy, c1vz,
             c1fx, c1fy, c1fz, c1ux, c1uy, c1uz, c1bst
@@ -407,6 +415,7 @@ def _streaming_scene_encoder_duel_kernel(
                     b_pavail, live, b_sx, b_sy, b_sz
                 )
             )
+
             (
                 c0x, c0y, c0z, c0_px, c0_py, c0_pz,
                 c0_pvx, c0_pvy, c0_pvz, c0_pavail
@@ -415,6 +424,7 @@ def _streaming_scene_encoder_duel_kernel(
                 c0_px, c0_py, c0_pz, c0_pvx, c0_pvy, c0_pvz,
                 c0_pavail, c0_avail, c_sx, c_sy, c_sz
             )
+
             (
                 c1x, c1y, c1z, c1_px, c1_py, c1_pz,
                 c1_pvx, c1_pvy, c1_pvz, c1_pavail
@@ -491,6 +501,7 @@ def _streaming_scene_encoder_duel_kernel(
         _store_vec3_bf16(out_ball_ptr, b_out + 6, zeros, zeros, zeros, rmask)
 
         c0_out = frame_idx * 56
+
         _store_car_features(
             out_cars_ptr, c0_out,
             o0x, o0y, o0z, o0vx, o0vy, o0vz,
@@ -499,6 +510,7 @@ def _streaming_scene_encoder_duel_kernel(
             o0brx, o0bry, o0brz, zeros, zeros, zeros,
             zeros, rmask
         )
+
         _store_car_features(
             out_cars_ptr, c0_out + 28,
             o1x, o1y, o1z, o1vx, o1vy, o1vz,
@@ -944,6 +956,20 @@ def _iter_tensors(tree: object) -> Iterator[torch.Tensor]:
             yield from _iter_tensors(item)
 
 
+def _restore_optimizer_state(
+    optimizer: torch.optim.Optimizer,
+    saved:     dict[torch.Tensor, dict[str, object]]
+) -> None:
+    for param, state in saved.items():
+        target = optimizer.state[param]
+
+        for key, value in state.items():
+            if torch.is_tensor(value):
+                target[key].copy_(value)
+            else:
+                target[key] = value
+
+
 # ---------------------------------------------------------------------------
 # 4. FastDuelDiscriminatorEngine
 # ---------------------------------------------------------------------------
@@ -967,6 +993,7 @@ class FastDuelDiscriminatorEngine:
         self.is_amp = args.discriminator_amp_reward
         self.batch_size = args.discriminator_batch_size
         self.inf_batch_size = args.discriminator_inference_microbatch_size
+
         self.chunk_half = 8192
         while self.chunk_half > 1024 and self.batch_size % self.chunk_half != 0:
             self.chunk_half //= 2
@@ -1000,6 +1027,7 @@ class FastDuelDiscriminatorEngine:
             torch.full((self.chunk_half,), -1.0 if self.is_amp else 0.0, device=self.device),
             torch.ones(self.chunk_half, device=self.device)
         ))
+
         self._loss_acc = torch.zeros((), device=self.device, dtype=torch.float32)
         self._proj_buf = torch.empty(
             (max(nc, self.inf_batch_size), self.window * 65),
@@ -1010,10 +1038,12 @@ class FastDuelDiscriminatorEngine:
             (self.inf_batch_size, 3), dtype=torch.float32, device=self.device
         )
         self._dproj_buf = torch.empty((mc, 64), dtype=torch.bfloat16, device=self.device)
+
         self._ph_h1 = torch.empty((nc, 128), dtype=torch.bfloat16, device=self.device)
         self._ph_h2 = torch.empty((nc, 64), dtype=torch.bfloat16, device=self.device)
         self._ph_dh1 = torch.empty((nc, 128), dtype=torch.bfloat16, device=self.device)
         self._ph_dh2 = torch.empty((nc, 64), dtype=torch.bfloat16, device=self.device)
+
         self._eh1 = torch.empty((mc, 128), dtype=torch.bfloat16, device=self.device)
         self._eh2 = torch.empty((mc, 64), dtype=torch.bfloat16, device=self.device)
         self._edh1 = torch.empty((mc, 128), dtype=torch.bfloat16, device=self.device)
@@ -1320,14 +1350,11 @@ class FastDuelDiscriminatorEngine:
 
         def restore() -> None:
             self.disc.load_state_dict(saved_state)
-            for p, state in saved_opt.items():
-                for k, v in state.items():
-                    if torch.is_tensor(v):
-                        self.optimizer.state[p][k].copy_(v)
-                    else:
-                        self.optimizer.state[p][k] = v
+            _restore_optimizer_state(self.optimizer, saved_opt)
+
             if self.target is not None and saved_target is not None:
                 self.target.load_state_dict(saved_target)
+
             self._found_inf.zero_()
 
         self._graph = capture_cuda_graph(
@@ -1371,6 +1398,71 @@ class FastDuelDiscriminatorEngine:
             self.device, run_chunk, warmup_fn=warmup, before_graph=reset_acc
         )
 
+    def _replay_full_chunks(
+        self,
+        generated: torch.Tensor,
+        expert:    torch.Tensor,
+        n_full:    int,
+        mirror:    bool,
+        grads:     list[torch.Tensor]
+    ) -> _DuelDiscWeights:
+        self._encode_interleaved_pair(generated, expert, mirror)
+        self._ensure_chunk_graph()
+        w = self._refresh_bf16_weights()
+
+        torch._foreach_zero_(grads)
+        self._loss_acc.zero_()
+        assert self._chunk_graph is not None
+
+        for c in range(n_full):
+            s0 = c * self.chunk_size
+            s1 = s0 + self.chunk_size
+            self._c_pad.copy_(self._pad_buf[s0:s1])
+            self._c_ball.copy_(self._ball_buf[s0:s1])
+            self._c_cars.copy_(self._cars_buf[s0:s1])
+            self._chunk_graph.replay()
+
+        return w
+
+    def _accumulate_remainder(
+        self,
+        w:         _DuelDiscWeights,
+        generated: torch.Tensor,
+        expert:    torch.Tensor,
+        mirror:    bool
+    ) -> None:
+        rem = len(generated)
+        neg_lbl = -1.0 if self.is_amp else 0.0
+        half = self.batch_size
+
+        self._encode_frames(
+            generated,
+            self._pad_buf[:rem],
+            self._ball_buf[:rem],
+            self._cars_buf[:rem],
+            mirror=mirror
+        )
+        self._encode_frames(
+            expert,
+            self._pad_buf[half : half + rem],
+            self._ball_buf[half : half + rem],
+            self._cars_buf[half : half + rem],
+            pad_override=self._pad_buf[:rem],
+            mirror=mirror
+        )
+
+        for start in range(0, rem, self.chunk_half):
+            stop = min(start + self.chunk_half, rem)
+            size = stop - start
+            p_c = torch.cat((self._pad_buf[start:stop], self._pad_buf[half + start : half + stop]), 0)
+            b_c = torch.cat((self._ball_buf[start:stop], self._ball_buf[half + start : half + stop]), 0)
+            c_c = torch.cat((self._cars_buf[start:stop], self._cars_buf[half + start : half + stop]), 0)
+            l_c = self._chunk_labels if size == self.chunk_half else torch.cat((
+                torch.full((size,), neg_lbl, device=self.device),
+                torch.ones(size, device=self.device)
+            ))
+            self._accumulate_chunk(w, p_c, b_c, c_c, l_c, 1.0)
+
     def _run_partial_batch(
         self,
         generated: torch.Tensor,
@@ -1380,66 +1472,48 @@ class FastDuelDiscriminatorEngine:
         count = len(generated)
         grads = [p.grad for p in self.disc.parameters()]
         loss_scale = 1.0 / (6.0 * count)
-
-        n_full = count // self.chunk_half
+        n_full = count // self.chunk_half if self.args.cuda_graphs else 0
         full_count = n_full * self.chunk_half
-        rem = count - full_count
 
-        if n_full and self.args.cuda_graphs:
-            self._encode_interleaved_pair(
-                generated[:full_count], expert[:full_count], mirror
+        if n_full:
+            w = self._replay_full_chunks(
+                generated[:full_count], expert[:full_count], n_full, mirror, grads
             )
-            self._ensure_chunk_graph()
-            w = self._refresh_bf16_weights()
-            torch._foreach_zero_(grads)
-            self._loss_acc.zero_()
-            assert self._chunk_graph is not None
-            for c in range(n_full):
-                s0 = c * self.chunk_size
-                s1 = s0 + self.chunk_size
-                self._c_pad.copy_(self._pad_buf[s0:s1])
-                self._c_ball.copy_(self._ball_buf[s0:s1])
-                self._c_cars.copy_(self._cars_buf[s0:s1])
-                self._chunk_graph.replay()
         else:
-            full_count = 0
-            rem = count
             w = _pack_bf16_weights(self.disc)
             torch._foreach_zero_(grads)
             self._loss_acc.zero_()
 
-        if rem:
-            neg_lbl = -1.0 if self.is_amp else 0.0
-            half = self.batch_size
-            self._encode_frames(
-                generated[full_count:],
-                self._pad_buf[:rem],
-                self._ball_buf[:rem],
-                self._cars_buf[:rem],
-                mirror=mirror
+        if full_count < count:
+            self._accumulate_remainder(
+                w, generated[full_count:], expert[full_count:], mirror
             )
-            self._encode_frames(
-                expert[full_count:],
-                self._pad_buf[half : half + rem],
-                self._ball_buf[half : half + rem],
-                self._cars_buf[half : half + rem],
-                pad_override=self._pad_buf[:rem],
-                mirror=mirror
-            )
-            for start in range(0, rem, self.chunk_half):
-                stop = min(start + self.chunk_half, rem)
-                size = stop - start
-                p_c = torch.cat((self._pad_buf[start:stop], self._pad_buf[half + start : half + stop]), 0)
-                b_c = torch.cat((self._ball_buf[start:stop], self._ball_buf[half + start : half + stop]), 0)
-                c_c = torch.cat((self._cars_buf[start:stop], self._cars_buf[half + start : half + stop]), 0)
-                l_c = self._chunk_labels if size == self.chunk_half else torch.cat((
-                    torch.full((size,), neg_lbl, device=self.device),
-                    torch.ones(size, device=self.device)
-                ))
-                self._accumulate_chunk(w, p_c, b_c, c_c, l_c, 1.0)
 
         self._loss_acc.mul_(loss_scale)
+
         return self._finish_batch_step(grads, loss_scale)
+
+    def _step_batch(
+        self,
+        generated: torch.Tensor,
+        expert:    torch.Tensor,
+        mirror:    bool
+    ) -> torch.Tensor:
+        can_graph = (
+            len(generated) == self.batch_size
+            and self.args.cuda_graphs
+            and self.batch_size % self.chunk_half == 0
+        )
+
+        if not can_graph:
+            return self._run_partial_batch(generated, expert, mirror)
+
+        self._encode_interleaved_pair(generated, expert, mirror)
+        self._ensure_graph()
+        assert self._graph is not None
+        self._graph.replay()
+
+        return self._loss_acc
 
     def update(
         self,
@@ -1460,25 +1534,13 @@ class FastDuelDiscriminatorEngine:
 
             for indices in order.split(self.batch_size):
                 count = len(indices)
+
                 if not count:
                     continue
 
                 generated = scenes.pairs(indices)
                 expert = experts.sample_raw(count)
-
-                if (
-                    count == self.batch_size
-                    and self.args.cuda_graphs
-                    and self.batch_size % self.chunk_half == 0
-                ):
-                    self._encode_interleaved_pair(generated, expert, mirror)
-                    self._ensure_graph()
-                    assert self._graph is not None
-                    self._graph.replay()
-                    total += self._loss_acc
-                else:
-                    total += self._run_partial_batch(generated, expert, mirror)
-
+                total += self._step_batch(generated, expert, mirror)
                 updates += 1
 
         if self._found_inf.item():
@@ -1488,6 +1550,21 @@ class FastDuelDiscriminatorEngine:
             )
 
         return {"discriminator/train_loss": (total / max(updates, 1)).item()}
+
+    def _eval_pairhead(
+        self,
+        proj:     torch.Tensor,
+        hw:       _PairHeadWeights,
+        logits:   torch.Tensor,
+        head_idx: int,
+        count:    int,
+        in_dim:   int
+    ) -> None:
+        _fused_pairhead_fwd_kernel[lambda meta: (triton.cdiv(count, meta["BM"]),)](
+            proj,
+            hw.w0, hw.b0, hw.w1, hw.b1, hw.w2, hw.b2,
+            logits, head_idx, 3, count, IN_DIM=in_dim
+        )
 
     @torch.no_grad()
     def score_rewards(
@@ -1516,12 +1593,7 @@ class FastDuelDiscriminatorEngine:
                 w.ego.head.w_proj, w.ego.head.b_proj,
                 proj, m
             )
-            _fused_pairhead_fwd_kernel[lambda meta: (triton.cdiv(count, meta["BM"]),)](
-                proj,
-                w.ego.head.w0, w.ego.head.b0, w.ego.head.w1, w.ego.head.b1,
-                w.ego.head.w2, w.ego.head.b2,
-                logits, 0, 3, count, IN_DIM=in_dim
-            )
+            self._eval_pairhead(proj, w.ego.head, logits, 0, count, in_dim)
 
             _fused_enc_proj_ego_ball_kernel[lambda meta: (triton.cdiv(m, meta["BM"]),)](
                 ball, cars, pad,
@@ -1530,12 +1602,7 @@ class FastDuelDiscriminatorEngine:
                 w.ego_ball.head.w_proj, w.ego_ball.head.b_proj,
                 proj, m
             )
-            _fused_pairhead_fwd_kernel[lambda meta: (triton.cdiv(count, meta["BM"]),)](
-                proj,
-                w.ego_ball.head.w0, w.ego_ball.head.b0, w.ego_ball.head.w1, w.ego_ball.head.b1,
-                w.ego_ball.head.w2, w.ego_ball.head.b2,
-                logits, 1, 3, count, IN_DIM=in_dim
-            )
+            self._eval_pairhead(proj, w.ego_ball.head, logits, 1, count, in_dim)
 
             _fused_enc_proj_global_kernel[lambda meta: (triton.cdiv(m, meta["BM"]),)](
                 ball, cars, pad,
@@ -1544,12 +1611,8 @@ class FastDuelDiscriminatorEngine:
                 w.global_.head.w_proj, w.global_.head.b_proj,
                 proj, m
             )
-            _fused_pairhead_fwd_kernel[lambda meta: (triton.cdiv(count, meta["BM"]),)](
-                proj,
-                w.global_.head.w0, w.global_.head.b0, w.global_.head.w1, w.global_.head.b1,
-                w.global_.head.w2, w.global_.head.b2,
-                logits, 2, 3, count, IN_DIM=in_dim
-            )
+            self._eval_pairhead(proj, w.global_.head, logits, 2, count, in_dim)
+
             return logits
 
         return score_imitation_rewards(scenes, rollout, self.args, eval_logits)

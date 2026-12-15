@@ -129,89 +129,100 @@ class WindowTransferTests(unittest.TestCase):
 
         return source, destination
 
+    def _check_window_transfer(self, old, new):
+        source, destination = self.models(old, new)
+        saved = source.state_dict()
+        state, reshaped = adapt_window_state(saved, destination, old)
+
+        destination.load_state_dict(state)
+
+        self.assertEqual(
+            reshaped,
+            {
+                f"heads.{i}.{WINDOW_WEIGHT_SUFFIX}"
+                for i in range(len(destination.heads))
+            }
+        )
+
+        for key, value in saved.items():
+            if key not in reshaped:
+                torch.testing.assert_close(state[key], value)
+
+        frame = destination.frame_width
+        shared = min(old, new) - 1
+
+        for key in reshaped:
+            before = saved[key].unflatten(1, (old, frame))
+            after = state[key].unflatten(1, (new, frame))
+
+            # Anchor frame, then most recent frames, then zeros.
+            torch.testing.assert_close(after[:, 0], before[:, 0])
+            torch.testing.assert_close(
+                after[:, new - shared:], before[:, old - shared:]
+            )
+            self.assertEqual(
+                after[:, 1:new - shared].abs().sum().item(), 0
+            )
+
     def test_layers_carry_and_frame_blocks_align(self):
         for old, new in ((2, 5), (3, 9), (5, 3), (9, 2)):
             with self.subTest(old=old, new=new):
-                source, destination = self.models(old, new)
-                saved = source.state_dict()
-                state, reshaped = adapt_window_state(saved, destination, old)
-
-                destination.load_state_dict(state)
-
-                self.assertEqual(
-                    reshaped,
-                    {
-                        f"heads.{i}.{WINDOW_WEIGHT_SUFFIX}"
-                        for i in range(len(destination.heads))
-                    }
-                )
-
-                for key, value in saved.items():
-                    if key not in reshaped:
-                        torch.testing.assert_close(state[key], value)
-
-                frame = destination.frame_width
-
-                for key in reshaped:
-                    before = saved[key].unflatten(1, (old, frame))
-                    after = state[key].unflatten(1, (new, frame))
-                    shared = min(old, new) - 1
-
-                    # Anchor frame, then most recent frames, then zeros.
-                    torch.testing.assert_close(after[:, 0], before[:, 0])
-                    torch.testing.assert_close(
-                        after[:, new - shared:], before[:, old - shared:]
-                    )
-                    self.assertEqual(
-                        after[:, 1:new - shared].abs().sum().item(), 0
-                    )
+                self._check_window_transfer(old, new)
 
 
 class DiscriminatorMirrorTests(unittest.TestCase):
+    def _check_mirror_team(self, team_size, reflection):
+        n_cars = 2 * team_size
+        frames = torch.randn(3, 5, layout.team_scene_size(team_size))
+        frames[0, :2] = float("nan")
+
+        original = frames.clone()
+        mask = torch.tensor([True, False, True])
+        mirrored = mirror_scene_pairs(frames, n_cars, mask)
+
+        torch.testing.assert_close(frames, original, equal_nan=True)
+        torch.testing.assert_close(mirrored[1], frames[1])
+        self.assertTrue(torch.isnan(mirrored[0, :2]).all())
+
+        for start in (0, *(9 + 21 * i for i in range(n_cars))):
+            for offset in ((0, 3) if start == 0 else (0, 3, 9, 12)):
+                source = frames[mask, :, start + offset:start + offset + 3]
+                actual = mirrored[mask, :, start + offset:start + offset + 3]
+
+                torch.testing.assert_close(
+                    actual, source @ reflection, equal_nan=True
+                )
+
+            # Angular velocity is axial: reflected cross products
+            # acquire the extra determinant sign of a reflection.
+            source = frames[mask, :, start + 6:start + 9]
+            actual = mirrored[mask, :, start + 6:start + 9]
+
+            torch.testing.assert_close(
+                actual, -source @ reflection, equal_nan=True
+            )
+
+            if not start:
+                continue
+
+            torch.testing.assert_close(
+                mirrored[..., start + 15:start + 21],
+                frames[..., start + 15:start + 21],
+                equal_nan=True
+            )
+
+        torch.testing.assert_close(
+            mirror_scene_pairs(mirrored, n_cars, mask),
+            original,
+            equal_nan=True
+        )
+
     def test_window_reflection_physics_padding_and_involution(self):
         reflection = torch.diag(torch.tensor([-1., 1., 1.]))
 
         for team_size in layout.TEAM_SIZES:
             with self.subTest(team_size=team_size):
-                n_cars = 2 * team_size
-                frames = torch.randn(3, 5, layout.team_scene_size(team_size))
-
-                frames[0, :2] = float("nan")
-
-                original = frames.clone()
-                mask = torch.tensor([True, False, True])
-                mirrored = mirror_scene_pairs(frames, n_cars, mask)
-
-                torch.testing.assert_close(frames, original, equal_nan=True)
-                torch.testing.assert_close(mirrored[1], frames[1])
-                self.assertTrue(torch.isnan(mirrored[0, :2]).all())
-
-                for start in (0, *(9 + 21 * i for i in range(n_cars))):
-                    for offset in ((0, 3) if start == 0 else (0, 3, 9, 12)):
-                        source = frames[mask, :, start + offset:start + offset + 3]
-                        actual = mirrored[mask, :, start + offset:start + offset + 3]
-
-                        torch.testing.assert_close(actual, source @ reflection, equal_nan=True)
-
-                    # Angular velocity is axial: reflected cross products
-                    # acquire the extra determinant sign of a reflection.
-                    source = frames[mask, :, start + 6:start + 9]
-                    actual = mirrored[mask, :, start + 6:start + 9]
-
-                    torch.testing.assert_close(actual, -source @ reflection, equal_nan=True)
-
-                    if not start:
-                        continue
-
-                    torch.testing.assert_close(
-                        mirrored[..., start + 15:start + 21],
-                        frames[..., start + 15:start + 21], equal_nan=True
-                    )
-
-                torch.testing.assert_close(
-                    mirror_scene_pairs(mirrored, n_cars, mask),
-                    original, equal_nan=True
-                )
+                self._check_mirror_team(team_size, reflection)
 
 
 class IntegratePositionsTests(unittest.TestCase):

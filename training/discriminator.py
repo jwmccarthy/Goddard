@@ -519,16 +519,16 @@ class Discriminator(nn.Module):
         super().__init__()
 
         layout = getattr(args, "discriminator_heads", "nested")
+
         if layout == "global":
             scopes = ("global",)
         elif layout in ("nested", "nested-no-ego"):
-            scopes = (
+            base = (
                 ("ego-ball", "ego-ball-teammates", "global")
                 if n_cars > 2
                 else ("ego-ball", "global")
             )
-            if layout == "nested":
-                scopes = ("ego", *scopes)
+            scopes = ("ego", *base) if layout == "nested" else base
         else:
             raise ValueError(f"Unknown discriminator head layout {layout!r}.")
 
@@ -804,6 +804,7 @@ def score_discriminator_logits(
             "discriminator_forward_kl_pooling",
             DEFAULT_FORWARD_KL_POOLING
         )
+
         return forward_kl_rewards(
             logits, args.discriminator_ratio_cap, pooling, downside_scale
         )

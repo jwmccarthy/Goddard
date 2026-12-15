@@ -446,10 +446,11 @@ class ReplayResultTests(unittest.TestCase):
 
 
 class ExpertDatasetContextTests(unittest.TestCase):
-    def _write_synthetic_replay(self, directory: Path, count: int = 40) -> Path:
+    def _write_synthetic_replay(self, directory: Path, count: int = 40) -> tuple[Path, dict]:
         path = directory / "blue-0-match1.npy"
         width = layout.team_replay_row_size(1)
         rows = np.zeros((count, width), dtype=np.float32)
+
         # Distinct finite ball & car positions (avoiding stationary kickoff poses).
         for i in range(count):
             rows[i, 0] = 0.2 + 0.01 * i
@@ -462,7 +463,9 @@ class ExpertDatasetContextTests(unittest.TestCase):
             rows[i, 32] = 0.05
             rows[i, 39] = -1.0
             rows[i, 44] = 1.0
+
         np.save(path, rows)
+
         path.with_suffix(".json").write_text(json.dumps({
             "frameskip":      layout.PARSED_FRAMESKIP,
             "team_size":      1,
@@ -471,6 +474,7 @@ class ExpertDatasetContextTests(unittest.TestCase):
             "ego_won":        True,
             "reconstruction": {"version": VERSION}
         }))
+
         quality = {
             "row_ticks":    np.arange(count, dtype=np.float32) * 4.0,
             "entity_ids":   np.array(["ball", "a", "b"]),
@@ -483,7 +487,9 @@ class ExpertDatasetContextTests(unittest.TestCase):
             "fresh_counts": np.full(count, 3, dtype=np.int32),
             "native_rows":  np.asarray(count)
         }
+
         write_confidence(path, quality, version=VERSION)
+
         return path, quality
 
     def test_replay_pairs_unsafe_filtering_and_cache(self):
