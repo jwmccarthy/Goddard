@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from replays.reconstruction import VERSION
+from replays.reconstruction import SUPPORTED_VERSIONS, VERSION
 from replays.timing import Status
 from replays.utils import file_sha256
 
@@ -61,7 +61,7 @@ def load_confidence(
 
         if (
             archive["format"].item() != FORMAT
-            or stored != VERSION
+            or stored not in SUPPORTED_VERSIONS
             or (version is not None and stored != version)
         ):
             raise ValueError(f"unsupported replay reconstruction quality: {target}")

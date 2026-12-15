@@ -15,8 +15,15 @@ def autocast(device: torch.device, enabled: bool) -> AbstractContextManager[None
     return torch.autocast(device.type, dtype=torch.bfloat16, enabled=enabled)
 
 
-def compilation_mode(*, cuda_graphs: bool = True) -> str:
-    return "max-autotune" if cuda_graphs else "max-autotune-no-cudagraphs"
+def compilation_mode(
+    *,
+    cuda_graphs: bool = True,
+    autotune:    bool = False
+) -> str:
+    if autotune:
+        return "max-autotune" if cuda_graphs else "max-autotune-no-cudagraphs"
+
+    return "reduce-overhead" if cuda_graphs else "default"
 
 
 def require_finite(tensor: torch.Tensor, name: str) -> None:

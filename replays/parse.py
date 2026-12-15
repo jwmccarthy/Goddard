@@ -77,7 +77,7 @@ def active_frames(
     metadata:    dict | None = None,
     diagnostics: list | None = None
 ) -> list[list[tuple[ReplayFrame, dict]]]:
-    times = replay.game_df["time"].to_numpy() * 120.0
+    times = replay.game_df["time"].to_numpy(dtype=np.float64) * 120.0
     periods = replay.analyzer["gameplay_periods"]
     segments: list[list[tuple[ReplayFrame, dict]]] = [[] for _ in periods]
 
@@ -380,13 +380,16 @@ def parse_period(
     if not np.isfinite(rows).all():
         return None
 
+    scoring_team = last.scoring_team if terminal else getattr(
+        samples[-1][0], "next_scoring_team", None
+    )
+
     outcome = None
 
-    if terminal:
-        if last.scoring_team not in (0, 1):
-            raise ValueError("goal frame has no valid scoring team")
-
-        outcome = "scored" if last.scoring_team == ego_team else "conceded"
+    if scoring_team in (0, 1):
+        outcome = "scored" if scoring_team == ego_team else "conceded"
+    elif terminal:
+        raise ValueError("goal frame has no valid scoring team")
 
     metadata = {
         "frameskip":       layout.PARSED_FRAMESKIP,

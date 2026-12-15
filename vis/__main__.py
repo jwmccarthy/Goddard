@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
+import sys
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -100,14 +102,20 @@ class ViewerHandler(SimpleHTTPRequestHandler):
         return
 
 
-def main() -> None:
-    configure_logging()
-
+def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Watch a Goddard checkpoint in the browser.")
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--seed", type=int, default=0)
 
-    parser.add_argument("--sample", action="store_true")
+    parser.add_argument(
+        "--sample", nargs="?", type=float, const=1.0, default=0.0,
+        metavar="TEMPERATURE",
+        help=(
+            "Sample actions at this temperature (default: 1 when supplied). "
+            "Lower values favor likely actions. Omit the flag or use 0 for "
+            "greedy playback."
+        )
+    )
     parser.add_argument("--replay-seed", type=int)
     parser.add_argument("--port", type=int, default=8000)
 
@@ -119,7 +127,25 @@ def main() -> None:
 
     parser.add_argument("--replay-dir", type=Path)
 
-    args = parser.parse_args()
+    # A bare --sample can also precede the positional checkpoint.
+    argv = sys.argv[1:]
+    for index, (option, value) in enumerate(zip(argv, argv[1:])):
+        if option == "--sample":
+            try:
+                float(value)
+            except ValueError:
+                argv[index] = "--sample=1"
+
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.sample) or args.sample < 0:
+        parser.error("--sample temperature must be finite and nonnegative")
+
+    return args
+
+
+def main() -> None:
+    configure_logging()
+    args = parse_arguments()
 
     match = Match(
         args.checkpoint,

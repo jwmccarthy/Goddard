@@ -23,10 +23,15 @@ from training.imitation import (
 from training.models import Agent
 from training.ppo import ppo_loss, update_ppo
 from training.replay_resets import ReplayResetDataset, ReplayResetProvider
-from training.rollout import Rollout, collect, compute_gae
+from training.rollout import (
+    Rollout,
+    collect,
+    compute_gae,
+    evaluate_timeouts,
+)
 
 
-def arguments(team_size=2):
+def arguments(team_size=2, *options):
     parser = argparse.ArgumentParser()
     add_ppo_arguments(parser)
     add_gaifo_arguments(parser)
@@ -37,7 +42,7 @@ def arguments(team_size=2):
         "--rollout", "4", "--minibatch-size", "16", "--update-epochs", "1",
         "--discriminator-update-microbatch-size", "3",
         "--discriminator-motion-noise-scale", "0",
-        "--discriminator-angular-noise-scale", "0"
+        "--discriminator-angular-noise-scale", "0", *options
     ])
 
     resolve_gaifo_defaults(args)
@@ -97,6 +102,7 @@ def write_replays(directory, team_size, count=260):
 
         metadata = {
             "ego_won":        side == 0,
+            "goal_outcome":   "scored" if side == 0 else "conceded",
             "frameskip":      layout.PARSED_FRAMESKIP,
             "goal_terminal":  False,
             "reconstruction": {"version": "legacy"}
@@ -135,25 +141,90 @@ class DiscriminatorScopeTests(unittest.TestCase):
         self.model = Discriminator(self.args, 4)
         self.frames = scenes()
 
+    def test_nested_no_ego_keeps_the_remaining_nested_scores(self):
+        for team_size in layout.TEAM_SIZES:
+            with self.subTest(team_size=team_size):
+                n_cars = 2 * team_size
+                nested = Discriminator(arguments(team_size), n_cars)
+                args = arguments(team_size, "--discriminator-heads=nested-no-ego")
+                model = Discriminator(args, n_cars)
+                self.assertEqual(model.names, nested.names[1:])
+
+                model.heads.load_state_dict(nested.heads[1:].state_dict())
+                frames = scenes(n_cars)
+                torch.testing.assert_close(model(frames), nested(frames)[:, 1:], rtol=0, atol=0)
+
     def test_information_boundaries(self):
         expected = self.model(self.frames)
 
-        self.assertEqual(self.model.names, ("ego", "global"))
-        self.assertEqual(expected.shape, (6, 2))
+        self.assertEqual(
+            self.model.names,
+            ("ego", "ego-ball", "ego-ball-teammates", "global")
+        )
+        self.assertEqual(expected.shape, (6, 4))
 
-        for car in (1, 2, 3):
-            changed = self.frames.clone()
-            changed[..., 9 + 21 * car + 3:9 + 21 * car + 16] += 2
-            actual = self.model(changed)
+        # Ball perturbation affects every head except ego.
+        changed_ball = self.frames.clone()
+        changed_ball[..., :6] += 2
+        actual_ball = self.model(changed_ball)
 
-            torch.testing.assert_close(actual[:, 0], expected[:, 0], rtol=0, atol=0)
+        torch.testing.assert_close(actual_ball[:, 0], expected[:, 0], rtol=0, atol=0)
+        for head in (1, 2, 3):
+            self.assertFalse(torch.equal(actual_ball[:, head], expected[:, head]))
 
-            self.assertFalse(torch.equal(actual[:, 1], expected[:, 1]))
+        # Teammate perturbation affects ego-ball-teammates and global only.
+        changed_ally = self.frames.clone()
+        changed_ally[..., 9 + 21 * 1 : 9 + 21 * 1 + 16] += 2
+        actual_ally = self.model(changed_ally)
 
-        changed = self.frames.clone()
-        changed[..., 3:9] += 2
+        for head in (0, 1):
+            torch.testing.assert_close(actual_ally[:, head], expected[:, head], rtol=0, atol=0)
+        for head in (2, 3):
+            self.assertFalse(torch.equal(actual_ally[:, head], expected[:, head]))
 
-        torch.testing.assert_close(self.model(changed)[:, 0], expected[:, 0], rtol=0, atol=0)
+        # Opponent perturbations affect global only.
+        for car in (2, 3):
+            changed_opp = self.frames.clone()
+            changed_opp[..., 9 + 21 * car : 9 + 21 * car + 16] += 2
+            actual_opp = self.model(changed_opp)
+
+            for head in (0, 1, 2):
+                torch.testing.assert_close(actual_opp[:, head], expected[:, head], rtol=0, atol=0)
+            self.assertFalse(torch.equal(actual_opp[:, 3], expected[:, 3]))
+
+    def test_duels_omits_teammates_head_and_trios_is_teammate_symmetric(self):
+        duels = Discriminator(arguments(1), 2)
+        self.assertEqual(duels.names, ("ego", "ego-ball", "global"))
+
+        duel_frames = scenes(n_cars=2)
+        duel_expected = duels(duel_frames)
+        self.assertEqual(duel_expected.shape, (6, 3))
+
+        changed_opp = duel_frames.clone()
+        changed_opp[..., 9 + 21 : 9 + 21 + 16] += 2
+        duel_actual = duels(changed_opp)
+
+        for head in (0, 1):
+            torch.testing.assert_close(duel_actual[:, head], duel_expected[:, head], rtol=0, atol=0)
+        self.assertFalse(torch.equal(duel_actual[:, 2], duel_expected[:, 2]))
+
+        trios = Discriminator(self.args, 6)
+        self.assertEqual(
+            trios.names,
+            ("ego", "ego-ball", "ego-ball-teammates", "global")
+        )
+
+        trios_frames = scenes(n_cars=6)
+        trios_expected = trios(trios_frames)
+        swapped = trios_frames.clone()
+        car1 = slice(9 + 21 * 1, 9 + 21 * 2)
+        car2 = slice(9 + 21 * 2, 9 + 21 * 3)
+        swapped[..., car1], swapped[..., car2] = (
+            trios_frames[..., car2].clone(),
+            trios_frames[..., car1].clone()
+        )
+
+        torch.testing.assert_close(trios(swapped), trios_expected, rtol=1e-5, atol=1e-5)
 
 
 class Codec:
@@ -234,6 +305,34 @@ class PerCarTrainingTests(unittest.TestCase):
 
         self.assertFalse(torch.equal(before, next(agent.actor.parameters())))
 
+    def test_sparse_timeouts_evaluate_only_truncated_actors(self):
+        args = arguments()
+        agent = Agent(93, (3, 3, 3, 2, 2, 3, 2), Codec(), 16, 1)
+        rollout = Rollout.allocate(4, 8, 93, 7, torch.device("cpu"))
+        rollout.timeout_values.zero_()
+
+        obs0 = scenes(count=8)[:, 0]
+        obs2 = scenes(count=8)[:, 1]
+        mask0 = torch.tensor([False, True, False, False, False, False, True, False])
+        mask2 = torch.tensor([True, False, False, False, False, False, False, False])
+
+        rollout.record_timeout(0, obs0, mask0)
+        rollout.record_timeout(1, obs0, torch.zeros(8, dtype=torch.bool))
+        rollout.record_timeout(2, obs2, mask2)
+
+        self.assertEqual(rollout.timeout_steps, [0, 2])
+
+        evaluate_timeouts(agent, rollout, torch.device("cpu"), args)
+
+        self.assertEqual(rollout.timeout_observations, [])
+
+        with torch.no_grad():
+            expected = torch.zeros(4, 8)
+            expected[0, mask0] = agent.get_value(obs0[mask0])
+            expected[2, mask2] = agent.get_value(obs2[mask2])
+
+        torch.testing.assert_close(rollout.timeout_values, expected)
+
 
 class ConstantDiscriminator(nn.Module):
     def forward(self, frames):
@@ -263,6 +362,7 @@ def rewards(frameskip, weight):
         bf16=False,
         discriminator_amp_reward=False,
         discriminator_log_reward=False,
+        discriminator_logit_reward=False,
         discriminator_forward_kl_reward=True,
         discriminator_ratio_cap=10.0,
         goal_reward_weight=100.0,
@@ -276,19 +376,67 @@ def rewards(frameskip, weight):
     return rollout.rewards, metrics
 
 
+class MixedHeadDiscriminator(nn.Module):
+    def forward(self, frames):
+        row = frames.new_tensor([5.0, -5.0, 0.0, 0.0])
+
+        return row.expand(len(frames), -1)
+
+
 class ImitationRewardScaleTests(unittest.TestCase):
     def test_equal_simulated_time_and_unscaled_goal_event(self):
         four, metrics_four = rewards(4, .5)
         eight, metrics_eight = rewards(8, 1.)
 
-        torch.testing.assert_close(four.sum(), torch.tensor(102.))
-        torch.testing.assert_close(eight.sum(), torch.tensor(102.))
+        # Forward-KL is adaptively zero-centered across live frames, so a
+        # constant discriminator adds 0 net imitation reward while leaving the
+        # unscaled goal event (100) and uncentered raw_reward_per_tick intact.
+        torch.testing.assert_close(four.sum(), torch.tensor(100.))
+        torch.testing.assert_close(eight.sum(), torch.tensor(100.))
 
-        self.assertAlmostEqual(metrics_four["imitation/reward_per_tick"], .125)
-        self.assertAlmostEqual(metrics_eight["imitation/reward_per_tick"], .125)
+        self.assertAlmostEqual(metrics_four["imitation/reward_per_tick"], 0.)
+        self.assertAlmostEqual(metrics_eight["imitation/reward_per_tick"], 0.)
         self.assertAlmostEqual(metrics_four["imitation/raw_reward_per_tick"], .25)
         self.assertAlmostEqual(metrics_eight["imitation/raw_reward_per_tick"], .125)
         self.assertEqual(metrics_four["imitation/goal_weight"], 100.)
+
+    def test_ratio_cap_tracks_selected_pooling(self):
+        rollout = Namespace(rewards=torch.zeros(2, 1), learner_mask=None)
+        args = Namespace(
+            gameplay_reward_weight=0.0,
+            imitation_reward_weight=1.0,
+            discriminator_inference_microbatch_size=16,
+            team_size=2,
+            discriminator_motion_noise_scale=0.0,
+            discriminator_angular_noise_scale=0.0,
+            bf16=False,
+            discriminator_amp_reward=False,
+            discriminator_log_reward=False,
+            discriminator_logit_reward=False,
+            discriminator_forward_kl_reward=True,
+            discriminator_ratio_cap=4.0,
+            goal_reward_weight=0.0,
+            frameskip=4
+        )
+
+        # With the default, disagreeing heads clip independently. A terminated
+        # row contributes neither reward nor a cap sample; the single live row
+        # is zero-centered while raw_reward_per_tick retains the capped mean.
+        scenes = FixedScenes(2)
+        scenes.terminated[-1] = True
+        metrics = imitation_rewards(MixedHeadDiscriminator(), scenes, rollout, args)
+        expected = (4 + math.exp(-5) + 1 + 1) / 4 - 1
+        torch.testing.assert_close(rollout.rewards, torch.zeros(2, 1))
+        self.assertAlmostEqual(metrics["imitation/raw_reward_per_tick"], expected / 8, places=6)
+        self.assertEqual(metrics["imitation/ratio_capped_fraction"], .25)
+
+        for pooling in ("logit", "probability"):
+            with self.subTest(pooling=pooling):
+                args.discriminator_forward_kl_pooling = pooling
+                metrics = imitation_rewards(MixedHeadDiscriminator(), scenes, rollout, args)
+                torch.testing.assert_close(rollout.rewards, torch.zeros(2, 1))
+                self.assertAlmostEqual(metrics["imitation/raw_reward_per_tick"], 0.0, places=6)
+                self.assertEqual(metrics["imitation/ratio_capped_fraction"], 0.0)
 
 
 if __name__ == "__main__":

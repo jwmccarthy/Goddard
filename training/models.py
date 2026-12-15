@@ -116,9 +116,35 @@ class Agent(nn.Module):
     def get_action(
         self,
         observations: torch.Tensor,
-        sample:       bool = True
+        sample:       bool = True,
+        *,
+        temperature:  float = 1.0
     ) -> torch.Tensor:
-        return self.get_action_and_log_prob(observations, sample=sample)[0]
+        """Choose masked actions; zero temperature takes the greedy action."""
+        if not sample or temperature in (0.0, 1.0):
+            return self.get_action_and_log_prob(
+                observations, sample=sample and temperature != 0
+            )[0]
+
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("temperature must be finite and nonnegative")
+
+        logits = self.actor(observations).float()
+        mask = self.action_codec.mask(observations)
+
+        # Center on each head's best legal action so even very cold
+        # temperatures cannot push every legal score below the mask.
+        legal = logits.masked_fill(~mask, -torch.inf)
+        scale = max(temperature, torch.finfo(logits.dtype).tiny)
+        logits = torch.cat(
+            [
+                (head - head.amax(-1, keepdim=True)) / scale
+                for head in legal.split(self.action_sizes, dim=-1)
+            ],
+            dim=-1
+        ).clamp_min(-1e9)
+
+        return sample_actions(logits, self.action_sizes, mask)[0]
 
     def get_action_and_value(
         self,

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from argparse import Namespace
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
 import torch
 
+from training.kernels import capture_done_obs
 from training.tensors import autocast, plain_tensor
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from training.self_play import OpponentPool
 
 Policy = Callable[..., tuple[torch.Tensor | None, ...]]
+Diagnostics = Callable[..., None]
 
 
 @dataclass
@@ -31,15 +33,25 @@ class Rollout:
     advantages:           torch.Tensor
     returns:              torch.Tensor
     learner_mask:         torch.Tensor | None = None
-    timeout_observations: torch.Tensor | None = None
-    truncations:          torch.Tensor | None = None
+    timeout_steps:        list[int] = field(default_factory=list)
+    timeout_actors:       list[torch.Tensor] = field(default_factory=list)
+    timeout_observations: list[torch.Tensor] = field(default_factory=list)
+    done_obs:             torch.Tensor | None = None
+    done_flat_idx:        torch.Tensor | None = None
+    done_is_trunc:        torch.Tensor | None = None
+    done_slot:            torch.Tensor | None = None
+    done_count:           torch.Tensor | None = None
 
-    def enable_deferred_timeouts(self) -> None:
-        if self.timeout_observations is not None:
-            return
+    def clear_timeouts(self) -> None:
+        self.timeout_steps.clear()
+        self.timeout_actors.clear()
+        self.timeout_observations.clear()
 
-        self.timeout_observations = torch.empty_like(self.observations)
-        self.truncations = torch.empty_like(self.dones)
+        if self.done_count is not None:
+            self.done_count.zero_()
+
+        if self.done_slot is not None:
+            self.done_slot.fill_(-1)
 
     def record_timeout(
         self,
@@ -47,8 +59,14 @@ class Rollout:
         observation: torch.Tensor,
         truncated:   torch.Tensor
     ) -> None:
-        self.timeout_observations[step].copy_(observation)
-        self.truncations[step].copy_(truncated)
+        if not truncated.any():
+            return
+
+        actors = truncated.nonzero().flatten()
+
+        self.timeout_steps.append(step)
+        self.timeout_actors.append(actors)
+        self.timeout_observations.append(observation[actors].clone())
 
     @classmethod
     def allocate(
@@ -57,18 +75,35 @@ class Rollout:
         agents:           int,
         observation_size: int,
         action_size:      int,
-        device:           torch.device
+        device:           torch.device,
+        *,
+        obs_dtype:    torch.dtype = torch.float32,
+        action_dtype: torch.dtype = torch.uint8
     ) -> "Rollout":
         shape = (steps, agents)
+        done_obs = done_flat_idx = done_is_trunc = done_slot = done_count = None
+
+        if device.type == "cuda":
+            cap = min(steps * agents, 65_536)
+            done_obs = torch.empty(
+                (cap, observation_size),
+                dtype=obs_dtype,
+                device=device
+            )
+            done_flat_idx = torch.empty(cap, dtype=torch.int32, device=device)
+            done_is_trunc = torch.empty(cap, dtype=torch.bool, device=device)
+            done_slot = torch.full(shape, -1, dtype=torch.int32, device=device)
+            done_count = torch.zeros(1, dtype=torch.int32, device=device)
 
         return cls(
             observations=torch.empty(
                 (*shape, observation_size),
+                dtype=obs_dtype,
                 device=device
             ),
             actions=torch.empty(
                 (*shape, action_size),
-                dtype=torch.long,
+                dtype=action_dtype,
                 device=device
             ),
             log_probs=torch.empty(shape, device=device),
@@ -77,7 +112,12 @@ class Rollout:
             values=torch.empty(shape, device=device),
             timeout_values=torch.empty(shape, device=device),
             advantages=torch.empty(shape, device=device),
-            returns=torch.empty(shape, device=device)
+            returns=torch.empty(shape, device=device),
+            done_obs=done_obs,
+            done_flat_idx=done_flat_idx,
+            done_is_trunc=done_is_trunc,
+            done_slot=done_slot,
+            done_count=done_count
         )
 
 
@@ -90,15 +130,21 @@ def collect(
     observation:   torch.Tensor,
     args:          Namespace,
     opponent_pool: OpponentPool | None = None,
-    transitions:   TransitionPairs | None = None
+    transitions:   TransitionPairs | None = None,
+    diagnostics:   Diagnostics | None = None
 ) -> torch.Tensor:
     rollout.timeout_values.zero_()
-    rollout.enable_deferred_timeouts()
+    rollout.clear_timeouts()
+
+    if transitions is not None and transitions.rollout_backed:
+        transitions.carry_history()
 
     if opponent_pool is None:
         rollout.learner_mask = None
     elif rollout.learner_mask is None:
         rollout.learner_mask = torch.empty_like(rollout.dones)
+
+    use_done_capture = rollout.done_obs is not None
 
     for step in range(args.rollout):
         torch.compiler.cudagraph_mark_step_begin()
@@ -115,26 +161,66 @@ def collect(
             with autocast(env.device, args.bf16):
                 opponent_pool.apply_actions(observation, rollout.actions[step])
 
+            step_actions = rollout.actions[step]
+        else:
+            cached = getattr(policy, "last_int32_actions", None)
+            step_actions = (
+                cached if cached is not None else actions.to(torch.int32)
+            )
+
         rollout.log_probs[step].copy_(log_prob)
         rollout.values[step].copy_(values)
 
-        result = env.step(rollout.actions[step])
+        result = env.step(step_actions)
         next_observation, reward, terminated, truncated, info = result
         next_observation = plain_tensor(next_observation)
+        final_observation = plain_tensor(info["final_obs"])
         done = terminated | truncated
 
-        if transitions is not None:
-            transitions.record(
-                step,
-                observation,
+        if diagnostics is not None:
+            diagnostics(
+                env.transition_car_touches,
                 next_observation,
-                plain_tensor(info["final_obs"]),
-                done,
-                terminated,
-                score_delta=transition_score_delta(env)
+                final_observation,
+                env.events.score_delta,
+                env.events.done,
+                env.events.truncated,
+                env._team_sign
             )
 
-        rollout.record_timeout(step, plain_tensor(info["final_obs"]), truncated)
+        if use_done_capture:
+            capture_done_obs(
+                final_observation,
+                done,
+                truncated,
+                step,
+                rollout.done_obs,
+                rollout.done_flat_idx,
+                rollout.done_is_trunc,
+                rollout.done_slot,
+                rollout.done_count
+            )
+        else:
+            rollout.record_timeout(step, final_observation, truncated)
+
+        if transitions is not None:
+            if transitions.rollout_backed:
+                transitions.record_meta(
+                    step, terminated, transition_score_delta(env)
+                )
+            else:
+                prev = rollout.observations[step]
+                if prev.dtype != next_observation.dtype:
+                    prev = prev.to(next_observation.dtype)
+                transitions.record(
+                    step,
+                    prev,
+                    next_observation,
+                    final_observation,
+                    done,
+                    terminated,
+                    score_delta=transition_score_delta(env)
+                )
 
         rollout.rewards[step].copy_(reward)
         rollout.dones[step].copy_(done)
@@ -146,8 +232,13 @@ def collect(
 
         observation = next_observation
 
+    if transitions is not None and transitions.rollout_backed:
+        transitions.finish_rollout(observation)
+
     evaluate_timeouts(agent, rollout, env.device, args)
-    env.drain_episode_reports()
+
+    if getattr(env, "_track_episode_reports", True):
+        env.drain_episode_reports()
 
     return observation
 
@@ -166,18 +257,64 @@ def evaluate_timeouts(
     args:    Namespace
 ) -> None:
     """Compact once at the rollout boundary and evaluate only true timeouts."""
-    indices = rollout.truncations.flatten().nonzero().flatten()
-    observations = rollout.timeout_observations.flatten(0, 1)
+
+    if rollout.done_obs is not None:
+        count = int(rollout.done_count.item())
+
+        if not count:
+            return
+
+        if count > len(rollout.done_obs):
+            raise RuntimeError(
+                f"Done observation capture overflowed ({count} > "
+                f"{len(rollout.done_obs)})"
+            )
+
+        is_trunc = rollout.done_is_trunc[:count]
+        indices = rollout.done_flat_idx[:count][is_trunc].long()
+
+        if not len(indices):
+            return
+
+        observations = rollout.done_obs[:count][is_trunc]
+        values = rollout.timeout_values.flatten()
+
+        for start in range(0, len(indices), args.minibatch_size):
+            stop = min(start + args.minibatch_size, len(indices))
+
+            with autocast(device, args.bf16):
+                result = agent.get_value(observations[start:stop])
+
+            values[indices[start:stop]] = result.to(values.dtype)
+
+        return
+
+    if not rollout.timeout_observations:
+        return
+
+    actors_per_step = rollout.rewards.shape[1]
+
+    indices = torch.cat(
+        [
+            actors + step * actors_per_step
+            for step, actors in zip(
+                rollout.timeout_steps, rollout.timeout_actors
+            )
+        ]
+    )
+
+    observations = torch.cat(rollout.timeout_observations)
     values = rollout.timeout_values.flatten()
 
-    for batch in indices.split(args.minibatch_size):
-        if not len(batch):
-            continue
+    for start in range(0, len(indices), args.minibatch_size):
+        stop = min(start + args.minibatch_size, len(indices))
 
         with autocast(device, args.bf16):
-            result = agent.get_value(observations[batch])
+            result = agent.get_value(observations[start:stop])
 
-        values[batch] = result.to(values.dtype)
+        values[indices[start:stop]] = result.to(values.dtype)
+
+    rollout.clear_timeouts()
 
 
 @torch.no_grad()

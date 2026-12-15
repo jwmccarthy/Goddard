@@ -244,13 +244,21 @@ class CompiledPPOUpdate:
             loss_function
         )
 
+        autotune = args.compile_autotune
+
         self.loss = torch.compile(
             gathered_ppo_loss,
             fullgraph=True,
-            mode=compilation_mode(cuda_graphs=args.cuda_graphs)
+            mode=compilation_mode(
+                cuda_graphs=args.cuda_graphs,
+                autotune=autotune
+            )
         )
 
-        mutation_mode = compilation_mode(cuda_graphs=False)
+        mutation_mode = compilation_mode(
+            cuda_graphs=False,
+            autotune=autotune
+        )
 
         self.check = torch.compile(
             ppo_gradient_check,
@@ -425,6 +433,20 @@ def update_ppo(
     step:          int = 0
 ) -> dict[str, float]:
     batch_state = prepare_ppo_batch(rollout, args, step)
+
+    fast = getattr(optimizer, "_goddard_fast_ppo", None)
+    if fast is None:
+        from training.ppo_fast import FastPPOUpdateEngine, supports_fast_ppo
+
+        if supports_fast_ppo(agent, optimizer, loss_function, args):
+            fast = FastPPOUpdateEngine(agent, optimizer, args)
+            optimizer._goddard_fast_ppo = fast
+        else:
+            optimizer._goddard_fast_ppo = False
+
+    if fast:
+        return fast.update(batch_state)
+
     functions = prepare_ppo_functions(optimizer, loss_function, args)
     guard = PPOUpdateGuard(optimizer)
 

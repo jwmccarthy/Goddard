@@ -155,7 +155,9 @@ class OpponentPool:
         batch = observations[indices]
         logits = self.residual(batch, identities[indices])
 
-        actions[indices] = self.agent.sample_action_logits(logits, batch)[0]
+        actions[indices] = self.agent.sample_action_logits(
+            logits, batch
+        )[0].to(actions.dtype)
 
     def state_dict(self) -> dict[str, object]:
         # Simulator episodes are not checkpointed. Resume starts fresh episodes,

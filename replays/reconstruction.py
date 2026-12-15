@@ -7,16 +7,23 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from replays import layout
-from replays.quality import motion_discontinuities, resample_period
+from replays.quality import (
+    motion_discontinuities,
+    resample_period,
+    sample_boost,
+)
 from replays.timing import (
     GRAVITY,
     TICK_RATE,
     Status,
     TimingFit,
     anchored_clock,
+    car_gravity,
     estimate_timing,
     impulse_motion,
+    joint_track_clock,
     magnitude,
+    shared_frame_clock,
 )
 
 if TYPE_CHECKING:
@@ -24,9 +31,11 @@ if TYPE_CHECKING:
     from rlgym_tools.rocket_league.replays.parsed_replay import ParsedReplay
     from rlgym_tools.rocket_league.replays.replay_frame import ReplayFrame
 
-VERSION = "native-v1"
+VERSION = "native-v3"
+SUPPORTED_VERSIONS = ("native-v1", "native-v2", VERSION)
 POSITION_SCALE = np.array(layout.POSITION_SCALE)
-CONTACT_MARGIN_TICKS = 12.0
+CONTACT_MARGIN_TICKS = 4.0
+CONTACT_GEOMETRY_TOLERANCE = 35.0
 POSITION = [f"pos_{axis}" for axis in "xyz"]
 VELOCITY = [f"vel_{axis}" for axis in "xyz"]
 ANGULAR = [f"ang_vel_{axis}" for axis in "xyz"]
@@ -118,6 +127,39 @@ def close_scene(positions: np.ndarray, available: np.ndarray) -> np.ndarray:
             close |= (distance < radius) & present
 
     return close
+
+
+def geometry_divergence(
+    before_positions: np.ndarray,
+    after_positions:  np.ndarray,
+    before_available: np.ndarray,
+    after_available:  np.ndarray,
+    tolerance:        float = CONTACT_GEOMETRY_TOLERANCE
+) -> np.ndarray:
+    """Flag close-scene frames where independent retiming distorts contact distance."""
+
+    diverged = np.zeros(len(before_positions), dtype=bool)
+
+    for first in range(before_positions.shape[1]):
+        for second in range(first + 1, before_positions.shape[1]):
+            radius = 400 if first == 0 else 200
+            before = magnitude(
+                before_positions[:, first] - before_positions[:, second]
+            )
+            after = magnitude(
+                after_positions[:, first] - after_positions[:, second]
+            )
+
+            present = (
+                before_available[:, first]
+                & before_available[:, second]
+                & after_available[:, first]
+                & after_available[:, second]
+            )
+            close = ((before < radius) | (after < radius)) & present
+            diverged |= close & (np.abs(after - before) > tolerance)
+
+    return diverged
 
 
 def scene_geometry(
@@ -431,7 +473,7 @@ class NativeTrack:
             predicted += fraction[:, None] * error
             position[smooth] = predicted[smooth]
 
-        gravity = GRAVITY if self.ball else np.zeros(3)
+        gravity = GRAVITY if self.ball else car_gravity(p0, p1)
 
         impulse, hit_time, impulse_error = impulse_motion(
             p0, p1, v0, v1, duration, gravity
@@ -501,18 +543,9 @@ class PeriodReconstruction:
 
         ids = list(samples[0][0].state.cars)
 
-        positions, available, event_times = [], [], []
+        event_times = []
 
         for tick, (frame, _) in zip(ticks, samples):
-            cars = [frame.state.cars[key] for key in ids]
-
-            positions.append([
-                frame.state.ball.position.copy(),
-                *[car.physics.position.copy() for car in cars]
-            ])
-
-            available.append([True, *[not car.is_demoed for car in cars]])
-
             if any(
                 car.ball_touches > 0 or car.bump_victim_id is not None
                 for car in frame.state.cars.values()
@@ -528,8 +561,6 @@ class PeriodReconstruction:
         events = np.unique(event_times)
         locked = within_events(ticks, events)
 
-        locked |= close_scene(np.asarray(positions), np.asarray(available))
-
         tracks = {
             "ball": NativeTrack.from_frame(
                 replay.ball_df.iloc[index], ticks, locked, ball=True
@@ -537,20 +568,41 @@ class PeriodReconstruction:
         }
 
         for key in ids:
-            actions = np.asarray([
-                frame.actions[key][5] for frame, _ in samples
-            ])
-
-            transitions = ticks[1:][actions[1:] != actions[:-1]]
-            car_locked = locked | within_events(ticks, transitions)
             source_key = key if key in replay.player_dfs else str(key)
 
             tracks[str(key)] = NativeTrack.from_frame(
                 replay.player_dfs[source_key].iloc[index],
                 ticks,
-                car_locked,
+                locked,
                 ball=False
             )
+
+        reference = shared_frame_clock(
+            ticks,
+            [(tr.ticks, tr.fit, tr.ball) for tr in tracks.values()]
+        )
+
+        for track in tracks.values():
+            idx = np.searchsorted(ticks, track.ticks).clip(0, len(ticks) - 1)
+            prev = (idx - 1).clip(0)
+            closer = (
+                np.abs(ticks[prev] - track.ticks)
+                < np.abs(ticks[idx] - track.ticks)
+            )
+            idx = np.where(closer, prev, idx)
+
+            clock, status, confidence = joint_track_clock(
+                track.ticks,
+                track.fit,
+                reference[idx],
+                track.boundary,
+                track.available,
+                track.position,
+                track.velocity
+            )
+            track.clock = clock
+            track.fit.status = status
+            track.fit.confidence = confidence
 
         return cls(tracks, ticks, events, locked)
 
@@ -583,28 +635,6 @@ class PeriodReconstruction:
         )
 
         self._write_states(rows, source_rows, states, ego_team)
-
-        scene_end = layout.team_scene_size(len(car_ids) // 2)
-        internal_start = layout.team_observation_size(len(car_ids) // 2)
-        internal = slice(internal_start, internal_start + layout.INTERNAL_SIZE)
-
-        guarded = self._geometry_guard(
-            baseline, rows, target, source_ticks, unsafe
-        )
-
-        rows[guarded, :scene_end] = baseline[guarded, :scene_end]
-        rows[guarded, internal] = baseline[guarded, internal]
-
-        source_ticks[guarded] = target[guarded, None]
-
-        replaced = Status.RETIMED | Status.ROTATION_FIT | Status.CONTACT_FIT
-        status[guarded] &= np.uint16(~int(replaced) & 0xffff)
-
-        status[guarded] |= (
-            Status.CONTACT_LOCK | Status.GEOMETRY_LOCK | Status.FALLBACK
-        )
-
-        confidence[guarded] = np.minimum(confidence[guarded], 0.25)
 
         if terminal:
             rows[-1] = baseline[-1]
@@ -682,8 +712,8 @@ class PeriodReconstruction:
             rows[:, start + 12:start + 15] = state.rotation[:, :, 2] * invert
             latest = latest_index(self.ticks, state.source_ticks)
 
-            rows[:, start + 15] = np.interp(
-                state.source_ticks, self.ticks, source_rows[:, start + 15]
+            rows[:, start + 15] = sample_boost(
+                self.ticks, source_rows[:, start + 15], state.source_ticks
             )
 
             rows[:, start + 16:start + 21] = source_rows[
@@ -719,8 +749,9 @@ class PeriodReconstruction:
 
         guard = within_events(target, self.events)
 
-        guard |= close_scene(before_position, before_available)
-        guard |= close_scene(after_position, after_available)
+        guard |= geometry_divergence(
+            before_position, after_position, before_available, after_available
+        )
         guard |= np.interp(target, self.ticks, self.locked.astype(float)) > 0
 
         # Include both sides of a contact interval, using actual exported poses.

@@ -7,9 +7,17 @@ from pathlib import Path
 import numpy as np
 import torch
 from carl.gymnasium import CARLBall, CARLCars, CARLResetState
+from carl.gymnasium.torch import _forward_up_to_quat
 
 from replays import layout
-from replays.dataset import parsed_directory, replay_paths
+from replays.cache import ReplayTensorCache
+from replays.dataset import (
+    parsed_directory,
+    replay_paths,
+    stationary_kickoff_frames,
+)
+
+PRE_GOAL_MARGIN_SECONDS = 0.5
 
 
 def replay_key(path: Path) -> tuple[Path, tuple[str, ...]]:
@@ -19,16 +27,21 @@ def replay_key(path: Path) -> tuple[Path, tuple[str, ...]]:
 
 
 def replay_reset_bounds(path: Path, count: int) -> tuple[int, int]:
-    """Keep only rows strictly over four seconds from either period boundary."""
+    """Keep active period rows, excluding the final 0.5s before a goal."""
     metadata = path.with_suffix(".json")
     values = json.loads(metadata.read_text())
     frameskip = values["frameskip"]
 
-    margin = math.ceil(4 * 120 / frameskip)
-    start = margin + 1
-    stop = max(start, count - 1 - margin)
+    goal_ended = bool(values.get("goal_terminal")) or (
+        values.get("goal_outcome") in ("scored", "conceded")
+    )
+    if not goal_ended:
+        return (0, count)
 
-    return (start, stop)
+    margin = math.ceil(PRE_GOAL_MARGIN_SECONDS * 120 / frameskip)
+    stop = max(0, count - 1 - margin)
+
+    return (0, stop)
 
 
 def valid_car_rotations(scenes: np.ndarray, n_cars: int) -> bool:
@@ -116,6 +129,7 @@ def replay_eligibility(
         & np.isfinite(internal).all(axis=(1, 2))
         & forward_valid
         & right_valid
+        & ~stationary_kickoff_frames(scene, n_cars)
     )
 
     start, stop = replay_reset_bounds(path, len(rows))
@@ -198,7 +212,10 @@ class ReplayResetSampler:
             if not valid_car_rotations(scenes, self.n_cars):
                 continue
 
-            eligible = (rows[:, -2:] <= 0.5).all(axis=-1)
+            eligible = (
+                (rows[:, -2:] <= 0.5).all(axis=-1)
+                & ~stationary_kickoff_frames(scenes, self.n_cars)
+            )
 
             if not eligible[row_index]:
                 continue
@@ -235,17 +252,48 @@ class ReplayResetDataset:
 
     def __init__(
         self,
-        directory:  str | Path,
-        team_size:  int,
-        device:     torch.device | str,
-        max_states: int = 500_000,
-        seed:       int = 0
+        directory:    str | Path,
+        team_size:    int,
+        device:       torch.device | str,
+        max_states:   int = 500_000,
+        seed:         int = 0,
+        cache:        bool = False,
+        host_storage: bool = False
     ) -> None:
         directory = parsed_directory(directory)
         self.n_cars = layout.team_car_count(team_size)
         scene_size = layout.team_scene_size(team_size)
+        storage = torch.device("cpu") if host_storage else torch.device(device)
 
         _, paths = replay_paths(directory, team_size)
+
+        store = None
+
+        if cache:
+            root = Path(__file__).resolve().parent.parent
+            sources = tuple(
+                root / name
+                for name in (
+                    "training/replay_resets.py",
+                    "replays/layout.py",
+                    "replays/dataset.py"
+                )
+            )
+            recipe = {
+                "team_size":  team_size,
+                "max_states": max_states,
+                "seed":       seed
+            }
+
+            store = ReplayTensorCache("resets", paths, recipe, sources)
+            data = store.load()
+
+            if data is not None:
+                self.eligible_states = data["eligible_states"]
+                self.frames = data["frames"].to(storage)
+                self.internal_states = data["internal_states"].to(storage)
+
+                return
 
         groups = {}
 
@@ -303,8 +351,18 @@ class ReplayResetDataset:
             raise ValueError(f"no eligible replay reset states in {directory.resolve()}")
 
         self.eligible_states = seen
-        self.frames = torch.from_numpy(frames[:size]).to(device)
-        self.internal_states = torch.from_numpy(internals[:size]).to(device)
+
+        data = {
+            "eligible_states": seen,
+            "frames":          torch.from_numpy(frames[:size]),
+            "internal_states": torch.from_numpy(internals[:size])
+        }
+
+        if store is not None:
+            store.save(data)
+
+        self.frames = data["frames"].to(storage)
+        self.internal_states = data["internal_states"].to(storage)
 
 
 class ReplayResetProvider:
@@ -312,20 +370,93 @@ class ReplayResetProvider:
 
     def __init__(
         self,
-        dataset:  ReplayResetDataset,
-        fraction: float = 0.5,
-        seed:     int = 0
+        dataset:      ReplayResetDataset,
+        fraction:     float = 0.5,
+        seed:         int = 0,
+        *,
+        device:       torch.device | str | None = None,
+        bank_size:    int | None = None,
+        refill_every: int = 16
     ) -> None:
         self.dataset = dataset
         self.fraction = fraction
+        self.device = (
+            torch.device(device)
+            if device is not None
+            else dataset.frames.device
+        )
 
-        device = dataset.frames.device
+        self.generator = torch.Generator(device=self.device).manual_seed(seed)
+        self.counts = torch.zeros(2, dtype=torch.int64, device=self.device)
+        self._bank: dict[str, torch.Tensor] | None = None
+        self._bank_size = 0
+        self._bank_rng: np.random.Generator | None = None
+        self._refill_every = refill_every
+        self._rollouts = 0
 
-        self.generator = torch.Generator(device=device).manual_seed(seed)
-        self.counts = torch.zeros(2, dtype=torch.int64, device=device)
+        if bank_size is not None and self.device.type == "cuda":
+            self._bank_size = min(bank_size, len(dataset.frames))
+            self._bank_rng = np.random.default_rng(seed + 104729)
+            self._populate_bank()
 
     @torch.no_grad()
-    def __call__(self, reset_mask: torch.Tensor) -> CARLResetState:
+    def _populate_bank(self) -> None:
+        total = len(self.dataset.frames)
+
+        if self._bank_size >= total:
+            scene = self.dataset.frames.to(self.device, non_blocking=True)
+            internal = self.dataset.internal_states.to(
+                self.device, non_blocking=True
+            )
+        else:
+            assert self._bank_rng is not None
+            choice = torch.from_numpy(
+                self._bank_rng.integers(0, total, size=self._bank_size)
+            )
+            src = self.dataset.frames.device
+            if src.type == "cuda":
+                choice = choice.to(src)
+            scene = self.dataset.frames[choice].to(
+                self.device, non_blocking=True
+            )
+            internal = self.dataset.internal_states[choice].to(
+                self.device, non_blocking=True
+            )
+
+        n_cars = self.dataset.n_cars
+        cars_raw = scene[:, layout.BALL_SIZE :].reshape(
+            -1, n_cars, layout.CAR_SIZE
+        )
+        typed = CARLResetState(
+            simulation_indices=None,
+            reset_mask=None,
+            ball=CARLBall.from_tensor(scene[:, : layout.BALL_SIZE]),
+            cars=CARLCars.from_tensor(cars_raw, n_cars),
+            car_internal_state=internal,
+            normalized=True
+        )
+        ball, cars = typed.physical()
+        rotation = _forward_up_to_quat(
+            cars.forward, cars.up, validate=False
+        ).contiguous()
+
+        self._bank = {
+            "ball_position":         ball.position.contiguous(),
+            "ball_velocity":         ball.velocity.contiguous(),
+            "ball_angular_velocity": ball.angular_velocity.contiguous(),
+            "car_position":          cars.position.contiguous(),
+            "car_rotation":          rotation,
+            "car_velocity":          cars.velocity.contiguous(),
+            "car_angular_velocity":  cars.angular_velocity.contiguous(),
+            "car_demoed":            cars.demoed.contiguous(),
+            "car_boost":             cars.boost.contiguous(),
+            "car_internal_state":    internal.contiguous()
+        }
+
+    @torch.no_grad()
+    def __call__(
+        self, reset_mask: torch.Tensor
+    ) -> CARLResetState | dict[str, torch.Tensor]:
         chance = torch.rand(
             reset_mask.shape,
             device=reset_mask.device,
@@ -333,6 +464,22 @@ class ReplayResetProvider:
         )
 
         selected = reset_mask & (chance < self.fraction)
+        self.counts[0] += selected.sum()
+        self.counts[1] += reset_mask.sum()
+
+        if self._bank is not None:
+            indices = torch.randint(
+                self._bank_size,
+                reset_mask.shape,
+                device=reset_mask.device,
+                generator=self.generator
+            )
+
+            return {
+                **self._bank,
+                "reset_mask":     selected,
+                "source_indices": indices
+            }
 
         indices = torch.randint(
             len(self.dataset.frames),
@@ -340,8 +487,6 @@ class ReplayResetProvider:
             device=reset_mask.device,
             generator=self.generator
         )
-
-        self.counts += torch.stack((selected.sum(), reset_mask.sum()))
 
         scene = self.dataset.frames[indices]
         internal = self.dataset.internal_states[indices]
@@ -360,6 +505,11 @@ class ReplayResetProvider:
     def diagnostic_metrics(self) -> dict[str, float]:
         selected, total = self.counts.cpu().tolist()
         self.counts.zero_()
+
+        if self._bank is not None and self._bank_size < len(self.dataset.frames):
+            self._rollouts += 1
+            if self._rollouts % self._refill_every == 0:
+                self._populate_bank()
 
         if not total:
             return {}

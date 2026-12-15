@@ -67,6 +67,35 @@ def interpolate(
         rows[:, column] = np.interp(ticks, ticks[valid], rows[valid, column])
 
 
+def sample_boost(
+    ticks:  np.ndarray,
+    values: np.ndarray,
+    target: np.ndarray
+) -> np.ndarray:
+    """Interpolate continuous boost drain while keeping pad pickups step-like."""
+    if len(ticks) < 2:
+        return np.full(len(target), values[0], dtype=float)
+
+    right = np.searchsorted(ticks, target, side="right").clip(1, len(ticks) - 1)
+    left = right - 1
+
+    span = ticks[right] - ticks[left]
+    safe_span = np.where(span > 0, span, 1.0)
+    fraction = np.where(
+        span > 0,
+        np.clip((target - ticks[left]) / safe_span, 0.0, 1.0),
+        0.0
+    )
+
+    v0 = values[left]
+    v1 = values[right]
+    linear = v0 + (v1 - v0) * fraction
+    step = np.where(fraction < 0.5, v0, v1)
+
+    # Upward jumps are discrete pad pickups or respawns, never smooth ramps.
+    return np.where(v1 > v0 + 1e-4, step, linear)
+
+
 def repair_frozen(
     rows:           np.ndarray,
     ticks:          np.ndarray,
@@ -82,6 +111,7 @@ def repair_frozen(
     repeated &= np.linalg.norm(velocity[1:], axis=-1) > 1
 
     interpolate(rows, ticks, repeated, slice(start, start + 3))
+    interpolate(rows, ticks, repeated, slice(start + 3, start + 6))
 
     if angular_scale is None:
         return
@@ -157,6 +187,10 @@ def resample(
         up -= np.sum(up * forward, axis=-1, keepdims=True) * forward
 
         up /= np.linalg.norm(up, axis=-1, keepdims=True).clip(1e-8)
+
+        resampled[:, car + 15] = sample_boost(
+            ticks, rows[:, car + 15], target_ticks
+        )
 
     discrete = []
 

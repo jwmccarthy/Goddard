@@ -17,5 +17,6 @@ runs/
 # Data: replay corpora, policy clips and skill labels.
 replays/duels/
 replays/duos/
+replays/trios/
 clips/
 labels/

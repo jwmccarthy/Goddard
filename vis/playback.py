@@ -139,7 +139,7 @@ class Match:
         seed:        int = 0,
         replay_dir:  Path | None = None,
         replay_seed: int | None = None,
-        sample:      bool = False
+        sample:      float = 0.0
     ) -> None:
         torch.manual_seed(seed)
 
@@ -159,7 +159,7 @@ class Match:
         self.requests = queue.SimpleQueue()
         self.replay_resets = None
         self.seed = seed
-        self.sample = sample
+        self.temperature = sample
         self.replay_seed = replay_seed
         self.thread = threading.Thread(target=self.run, daemon=True)
 
@@ -280,7 +280,9 @@ class Match:
                         timestep = self.config["frameskip"] / 120.0
                         deadline = time.monotonic()
 
-                actions = self.agent.get_action(observation, sample=self.sample)
+                actions = self.agent.get_action(
+                    observation, temperature=self.temperature
+                )
 
                 ball, cars, pads = snapshot(self.env)
 

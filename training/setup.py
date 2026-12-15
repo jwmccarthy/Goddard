@@ -11,6 +11,7 @@ from carl.gymnasium import CARLTorchVectorEnv
 from training.checkpoints import read_checkpoint
 from training.models import Agent
 from training.ppo import ppo_loss
+from training.ppo_fast import FastCollectPolicy, supports_fast_collect_policy
 from training.residual import attach_residual_actor
 from training.rollout import Rollout, compute_gae
 from training.tensors import compilation_mode, configure_compilation_warnings
@@ -19,7 +20,9 @@ from training.tensors import compilation_mode, configure_compilation_warnings
 def build_env(
     args:           Namespace,
     reward_funcs:   Callable[..., torch.Tensor] | None = None,
-    capture_events: bool = False
+    capture_events: bool = False,
+    *,
+    fast_env:       bool = False
 ) -> CARLTorchVectorEnv:
     return CARLTorchVectorEnv(
         n_sim=args.n_sim,
@@ -34,13 +37,19 @@ def build_env(
         reward_funcs=reward_funcs,
         masked_resets=True,
         defer_episode_reporting=True,
-        capture_events=capture_events
+        capture_events=capture_events,
+        copy_outputs=not fast_env,
+        pack_state=not fast_env,
+        transition_obs_done_only=fast_env,
+        track_episode_reports=not fast_env
     )
 
 
 def prepare(
-    args:    Namespace,
-    shaping: bool = False
+    args:     Namespace,
+    shaping:  bool = False,
+    *,
+    fast_env: bool = False
 ) -> tuple[CARLTorchVectorEnv, Agent, torch.optim.Optimizer, Rollout]:
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -51,7 +60,7 @@ def prepare(
 
     torch.set_float32_matmul_precision("high")
 
-    env = build_env(args, capture_events=shaping)
+    env = build_env(args, capture_events=shaping, fast_env=fast_env)
 
     try:
         agent = Agent(
@@ -114,15 +123,24 @@ def compile_functions(
     agent: Agent,
     args:  Namespace
 ) -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
-    policy = agent.get_action_and_value
+    use_fast_policy = supports_fast_collect_policy(agent, args)
+    policy: Callable[..., Any] = (
+        FastCollectPolicy(agent, args)
+        if use_fast_policy
+        else agent.get_action_and_value
+    )
     loss_function = ppo_loss
     gae_function = compute_gae
 
     if args.compile:
         configure_compilation_warnings()
 
-        mode = compilation_mode(cuda_graphs=args.cuda_graphs)
-        policy = torch.compile(policy, fullgraph=True, mode=mode)
+        mode = compilation_mode(
+            cuda_graphs=args.cuda_graphs,
+            autotune=args.compile_autotune
+        )
+        if not use_fast_policy:
+            policy = torch.compile(policy, fullgraph=True, mode=mode)
         loss_function = torch.compile(loss_function, fullgraph=True, mode=mode)
         gae_function = torch.compile(gae_function, fullgraph=True)
 
