@@ -1,19 +1,11 @@
-"""Select the actual playing roster for each decoded gameplay period."""
-
 from copy import copy
 
 
-def _record(diagnostics: list | None, entry: dict) -> None:
-    if diagnostics is not None:
-        diagnostics.append(entry)
-
-
-def source_teams(metadata: dict | None) -> dict[tuple, bool]:
-    """Map (platform, id) to is_orange from source replay metadata."""
+def source_teams(metadata: dict) -> dict[tuple, bool]:
     teams = {}
 
     for orange, team in enumerate(("blue", "orange")):
-        for player in (metadata or {}).get(team, {}).get("players", []):
+        for player in metadata.get(team, {}).get("players", []):
             identity = player.get("id", {})
             key = (identity.get("platform", "").lower(), identity.get("id"))
 
@@ -25,7 +17,7 @@ def source_teams(metadata: dict | None) -> dict[tuple, bool]:
     return teams
 
 
-def period_end(replay, period: dict, index: int, diagnostics: list | None) -> int:
+def period_end(replay, period: dict, index: int, diagnostics: list) -> int:
     end = period.get("goal_frame")
 
     if end is not None:
@@ -46,7 +38,7 @@ def period_end(replay, period: dict, index: int, diagnostics: list | None) -> in
 
     end = period["end_frame"] = int(sleeping[0])
 
-    _record(diagnostics, {
+    diagnostics.append({
         "period":    index,
         "action":    "trimmed_sleeping_tail",
         "end_frame": end
@@ -62,7 +54,7 @@ def period_roster(
     start:       int,
     end:         int,
     index:       int,
-    diagnostics: list | None
+    diagnostics: list
 ) -> list[dict]:
     roster = []
 
@@ -75,7 +67,7 @@ def period_roster(
 
         if player.get("is_orange") is None and key in teams:
             player["is_orange"] = teams[key]
-            _record(diagnostics, {
+            diagnostics.append({
                 "period":    index,
                 "action":    "team_from_source",
                 "player":    uid,
@@ -95,8 +87,7 @@ def balanced(roster: list[dict], size: int) -> bool:
     )
 
 
-def period_replays(replay, team_size=None, metadata=None, diagnostics=None):
-    """Keep reconnect actors separate and omit periods spanning roster changes."""
+def period_replays(replay, team_size: int, metadata: dict, diagnostics: list):
     teams = source_teams(metadata)
     players = {p["unique_id"]: p for p in replay.metadata["players"]}
 
@@ -110,8 +101,6 @@ def period_replays(replay, team_size=None, metadata=None, diagnostics=None):
 
         spans[uid] = (valid.index[0], valid.index[-1])
 
-    expected_size = team_size
-
     for index, original in enumerate(replay.analyzer["gameplay_periods"]):
         period = dict(original)
         start = period["start_frame"]
@@ -121,10 +110,8 @@ def period_replays(replay, team_size=None, metadata=None, diagnostics=None):
             spans, players, teams, start, end, index, diagnostics
         )
 
-        size = expected_size if expected_size is not None else len(roster) // 2
-
-        if not roster or not balanced(roster, size):
-            _record(diagnostics, {
+        if not balanced(roster, team_size):
+            diagnostics.append({
                 "period":      index,
                 "action":      "omitted_roster_change",
                 "start_frame": start,
@@ -132,11 +119,7 @@ def period_replays(replay, team_size=None, metadata=None, diagnostics=None):
                 "players":     [p["unique_id"] for p in roster]
             })
 
-            yield index, None
-
             continue
-
-        expected_size = size
 
         view = copy(replay)
         view.metadata = {**replay.metadata, "players": roster}

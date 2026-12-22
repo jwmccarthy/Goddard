@@ -1,7 +1,6 @@
 import hashlib
 import json
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, local
 from typing import Any, Callable, Iterator
@@ -19,8 +18,7 @@ load_dotenv()
 
 API_URL = "https://ballchasing.com/api"
 API_RETRIES = 5
-LIST_RATE = 16.0
-DOWNLOAD_RATE = 2.0
+REQUEST_INTERVAL = 0.5
 REQUEST_TIMEOUT = 30
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 
@@ -29,13 +27,6 @@ retry_transient = retry(
     stop=stop_after_attempt(API_RETRIES),
     reraise=True
 )
-
-
-@dataclass(slots=True)
-class ReplayPage:
-
-    replays:  list[dict[str, Any]]
-    next_url: str | None
 
 
 def _retry_delay(response: requests.Response, attempt: int) -> float:
@@ -65,16 +56,17 @@ class BallchasingClient:
 
     def __init__(
         self,
-        token:         str,
-        list_rate:     float = LIST_RATE,
-        download_rate: float = DOWNLOAD_RATE
+        token:     str,
+        directory: Path,
+        refresh:   bool
     ) -> None:
         self.headers = {"Authorization": token}
         self.session = requests.Session()
         self.session.headers.update(self.headers)
 
-        self.list_interval = 1.0 / list_rate
-        self.download_interval = 1.0 / download_rate
+        self.cache = directory
+        self.cache.mkdir(parents=True, exist_ok=True)
+        self.refresh = refresh
 
         self._download_lock = Lock()
         self._next_download_at = time.monotonic()
@@ -87,8 +79,13 @@ class BallchasingClient:
                 "refusing to send Ballchasing credentials to another endpoint"
             )
 
-        time.sleep(self.list_interval)
+        key = json.dumps([url, params], sort_keys=True)
+        path = self.cache / (hashlib.sha256(key.encode()).hexdigest() + ".json")
 
+        if path.exists() and not self.refresh:
+            return json.loads(path.read_text())
+
+        time.sleep(REQUEST_INTERVAL)
         params = {key.replace("_", "-"): value for key, value in params.items()}
 
         response = _send_with_backoff(
@@ -96,16 +93,27 @@ class BallchasingClient:
         )
 
         response.raise_for_status()
+        result = response.json()
+        write_json(path, result)
 
-        return response.json()
+        return result
 
-    def get(self, url: str, **params: Any) -> ReplayPage:
-        content = self.get_json(url, **params)
+    def entries(self, resource: str, **params: Any) -> Iterator[dict[str, Any]]:
+        page = self.get_json(f"{API_URL}/{resource}", **params)
 
-        return ReplayPage(
-            replays=content["list"],
-            next_url=content.get("next")
-        )
+        while True:
+            yield from page["list"]
+            url = page.get("next")
+
+            if not url:
+                return
+
+            query = parse_qs(urlparse(url).query)
+            missing = {
+                key: value for key, value in params.items()
+                if key.replace("_", "-") not in query
+            }
+            page = self.get_json(url, **missing)
 
     def _download_session(self) -> requests.Session:
         session = getattr(self._download_sessions, "session", None)
@@ -117,16 +125,13 @@ class BallchasingClient:
 
         return session
 
-    def _wait_for_download_slot(self) -> None:
+    def _fetch_file(self, replay_id: str) -> requests.Response:
         with self._download_lock:
             now = time.monotonic()
             download_at = max(now, self._next_download_at)
-            self._next_download_at = download_at + self.download_interval
+            self._next_download_at = download_at + REQUEST_INTERVAL
 
         time.sleep(max(0.0, download_at - now))
-
-    def _fetch_file(self, replay_id: str) -> requests.Response:
-        self._wait_for_download_slot()
 
         return self._download_session().get(
             f"{API_URL}/replays/{replay_id}/file",
@@ -150,61 +155,3 @@ class BallchasingClient:
         temporary.replace(path)
 
         return True
-
-    def iter_replay_pages(
-        self,
-        **params: Any
-    ) -> Iterator[list[dict[str, Any]]]:
-        page = self.get(f"{API_URL}/replays", **params)
-
-        while True:
-            yield page.replays
-
-            if not page.next_url:
-                break
-
-            next_params = parse_qs(urlparse(page.next_url).query)
-
-            missing = {
-                key: value
-                for key, value in params.items()
-                if key.replace("_", "-") not in next_params
-            }
-
-            page = self.get(page.next_url, **missing)
-
-    def find_replay_entries(self, **params: Any) -> list[dict[str, Any]]:
-        replays: list[dict[str, Any]] = []
-
-        for page in self.iter_replay_pages(**params):
-            replays.extend(page)
-
-        return replays
-
-
-class CachedClient(BallchasingClient):
-    """Credential-free response cache for resumable downloads."""
-
-    def __init__(
-        self,
-        token:     str,
-        directory: str | Path,
-        refresh:   bool = False
-    ) -> None:
-        super().__init__(token, list_rate=2.0, download_rate=2.0)
-
-        self.cache = Path(directory)
-        self.cache.mkdir(parents=True, exist_ok=True)
-        self.refresh = refresh
-
-    def get_json(self, url: str, **params: Any) -> dict[str, Any]:
-        key = json.dumps([url, params], sort_keys=True)
-        path = self.cache / (hashlib.sha256(key.encode()).hexdigest() + ".json")
-
-        if path.exists() and not self.refresh:
-            return json.loads(path.read_text())
-
-        result = super().get_json(url, **params)
-        write_json(path, result)
-
-        return result

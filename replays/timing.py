@@ -227,9 +227,9 @@ def estimate_timing(
 
 
 def anchored_clock(
-    ticks:  np.ndarray,
-    fit:    TimingFit,
-    locked: np.ndarray,
+    ticks:         np.ndarray,
+    fit:           TimingFit,
+    locked:        np.ndarray,
     *,
     maximum_shift: float = 6,
     edge_ticks:    float = 12

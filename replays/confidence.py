@@ -33,10 +33,10 @@ def write_confidence(
     status = quality["status"]
 
     return {
-        "version":        version,
-        "quality_format": FORMAT,
-        "status_bits":    {item.name.lower(): int(item) for item in Status},
-        "status_counts":  {
+        "version":         version,
+        "quality_format":  FORMAT,
+        "status_bits":     {item.name.lower(): int(item) for item in Status},
+        "status_counts":   {
             item.name.lower(): int(((status & item) != 0).sum())
             for item in Status
         },

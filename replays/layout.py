@@ -27,6 +27,7 @@ OPP_GOAL = np.array([0.0, 5120.0, 321.3875])
 
 BOOST_PAD_POSITIONS = np.asarray(CARL_BOOST_PAD_POSITIONS, dtype=np.float32)
 
+
 def team_car_count(team_size: int) -> int:
     return 2 * team_size
 
