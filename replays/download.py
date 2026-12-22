@@ -10,41 +10,27 @@ from pathlib import Path
 from typing import Any
 
 from replays import REPLAYS_DIR
-from replays.api import API_URL, CachedClient
+from replays.api import API_URL, BallchasingClient
 from replays.utils import file_sha256, write_json
 from training.logging import configure_logging
 
 
-def group_children(
-    client:   CachedClient,
-    group_id: str
-) -> list[dict[str, Any]]:
-    page = client.get(f"{API_URL}/groups", group=group_id, count=200)
-
-    children = list(page.replays)
-
-    while page.next_url:
-        page = client.get(page.next_url)
-        children.extend(page.replays)
-
-    return sorted(
-        children,
-        key=lambda group: (group.get("name", ""), group["id"])
-    )
-
-
 def discover(
-    client:         CachedClient,
+    client:         BallchasingClient,
     root:           dict[str, Any],
     include_groups: str | None = None
 ) -> dict[str, dict[str, Any]]:
     entries: dict[str, dict[str, Any]] = {}
     visited: set[str] = set()
     pattern = re.compile(include_groups, re.IGNORECASE) if include_groups else None
+    group = client.get_json(f"{API_URL}/groups/{root['group_id']}")
+    pending = [(group, [], False)]
 
-    def walk(group: dict[str, Any], path: list[str], selected: bool) -> None:
+    while pending:
+        group, path, selected = pending.pop()
+
         if group["id"] in visited:
-            return
+            continue
 
         visited.add(group["id"])
 
@@ -54,42 +40,33 @@ def discover(
         selected = selected or pattern is None or bool(pattern.search(name))
         direct = group.get("direct_replays")
 
-        if direct != 0 and selected:
-            for item in client.find_replay_entries(
-                group=group["id"],
-                count=200,
-                sort_by="replay-date",
-                sort_dir="asc"
-            ):
-                uid = item["id"].lower()
+        total = group.get("total_replays", group.get("indirect_replays"))
 
-                record = entries.setdefault(
-                    uid,
-                    {"id": uid, "metadata": item, "occurrences": []}
-                )
+        if not direct or direct != total:
+            children = sorted(
+                client.entries("groups", group=group["id"], count=200),
+                key=lambda child: (child.get("name", ""), child["id"])
+            )
+            pending.extend((child, path, selected) for child in reversed(children))
 
-                record["occurrences"].append(
-                    {"group_id": group["id"], "path": path}
-                )
+        if direct == 0 or not selected:
+            continue
 
-        if (
-            direct
-            and group.get("total_replays", group.get("indirect_replays"))
-            == direct
+        for item in client.entries(
+            "replays", group=group["id"], count=200,
+            sort_by="replay-date", sort_dir="asc"
         ):
-            return
-
-        for child in group_children(client, group["id"]):
-            walk(child, path, selected)
-
-    group = client.get_json(f"{API_URL}/groups/{root['group_id']}")
-    walk(group, [], False)
+            uid = item["id"].lower()
+            record = entries.setdefault(
+                uid, {"id": uid, "metadata": item, "occurrences": []}
+            )
+            record["occurrences"].append({"group_id": group["id"], "path": path})
 
     return entries
 
 
 def _download_one(
-    client: CachedClient,
+    client: BallchasingClient,
     uid:    str,
     raw:    Path
 ) -> str | None:
@@ -100,7 +77,7 @@ def _download_one(
 
 
 def fetch_pending(
-    client:  CachedClient,
+    client:  BallchasingClient,
     pending: list[str],
     raw:     Path,
     workers: int,
@@ -191,7 +168,7 @@ def _merge_entry(
 
 
 def collect(
-    client:  CachedClient,
+    client:  BallchasingClient,
     config:  dict[str, Any],
     output:  Path,
     records: dict[str, dict[str, Any]]
@@ -225,7 +202,7 @@ def download(
     raw = output / "raw"
     raw.mkdir(parents=True, exist_ok=True)
 
-    client = CachedClient(
+    client = BallchasingClient(
         os.environ["BALLCHASING_TOKEN"], output / "provenance/api_cache", refresh
     )
 

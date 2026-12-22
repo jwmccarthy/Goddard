@@ -41,7 +41,6 @@ def _digest_path_stats(digest: Any, path: Path) -> None:
 
 
 class ReplayTensorCache:
-    """Disk cache keyed by input file stats, recipe parameters and code."""
 
     def __init__(
         self,

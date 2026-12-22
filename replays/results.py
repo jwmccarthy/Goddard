@@ -1,5 +1,3 @@
-"""Point and match outcomes for discriminator expert selection."""
-
 import json
 import logging
 from pathlib import Path
@@ -14,19 +12,6 @@ GOAL_TRIGGER_Y = GOAL_LINE_Y + BALL_RADIUS
 GOAL_MOUTH_X = 950.0
 GOAL_MOUTH_Z = 700.0
 GRAVITY = 650.0
-
-
-def winning_team(metadata: dict) -> int | None:
-    game = metadata.get("game", {})
-    scores = (game.get("team_0_score"), game.get("team_1_score"))
-
-    if any(type(score) is not int or score < 0 for score in scores):
-        return None
-
-    if scores[0] == scores[1]:
-        return None
-
-    return int(scores[1] > scores[0])
 
 
 def infer_goal_outcome(path: Path) -> str | None:
@@ -71,22 +56,14 @@ def infer_goal_outcome(path: Path) -> str | None:
     return None
 
 
-def winning_perspectives(
-    paths:     list[Path],
-    directory: Path,
-    unknown:   bool = False
-) -> list[Path]:
+def winning_perspectives(paths: list[Path]) -> list[Path]:
     """Select perspectives whose period ended in a won point (scored goal)."""
 
-    del directory
-    selected, unresolved = [], []
-    conceded = 0
-    no_goal = 0
+    selected = []
 
     for path in paths:
         metadata = path.with_suffix(".json")
         values = json.loads(metadata.read_text()) if metadata.is_file() else {}
-        has_outcome = "goal_outcome" in values
         outcome = values.get("goal_outcome")
 
         if outcome is None:
@@ -94,27 +71,7 @@ def winning_perspectives(
 
         if outcome == "scored":
             selected.append(path)
-        elif outcome == "conceded":
-            conceded += 1
-        elif has_outcome:
-            no_goal += 1
-        else:
-            unresolved.append(path)
 
-    logging.info(
-        "Expert perspectives: %s scored, %s conceded, %s no-goal, %s unknown.",
-        f"{len(selected):,}",
-        f"{conceded:,}",
-        f"{no_goal:,}",
-        f"{len(unresolved):,}"
-    )
+    logging.info("Expert perspectives: %s won points.", f"{len(selected):,}")
 
-    if unknown:
-        selected.extend(unresolved)
-    elif unresolved:
-        logging.warning(
-            "Excluded %s expert perspectives with unknown point outcomes.",
-            f"{len(unresolved):,}"
-        )
-
-    return sorted(selected)
+    return selected

@@ -17,7 +17,6 @@ from replays import REPLAYS_DIR, layout
 from replays.confidence import write_confidence
 from replays.periods import period_replays
 from replays.reconstruction import VERSION, PeriodReconstruction
-from replays.results import winning_team
 from replays.utils import file_sha256, write_json
 from training.logging import configure_logging
 
@@ -49,48 +48,31 @@ BLUE_PADS = CARL_TO_RLGYM_PAD
 ORANGE_PADS = CARL_TO_RLGYM_PAD[MIRRORED_PAD]
 
 
-def _load_raw_replay(
-    path:         Path,
-    carball_path: Path | None
-) -> ParsedReplay | None:
+def load_replay(path: Path, carball_path: Path) -> ParsedReplay:
     with TemporaryDirectory() as temporary:
         result = parsed_replay.process_replay(
             str(path),
             temporary,
-            carball_path=str(carball_path) if carball_path else None,
+            carball_path=str(carball_path),
             skip_existing=False
         )
 
-        if result.returncode:
-            return None
+        result.check_returncode()
 
         return ParsedReplay.load(Path(temporary) / path.stem)
 
 
-def load_replay(path: Path, carball_path: Path | None = None) -> ParsedReplay | None:
-    try:
-        if path.suffix == ".replay":
-            return _load_raw_replay(path, carball_path)
-
-        return ParsedReplay.load(path)
-    except (FileNotFoundError, ValueError, RuntimeError):
-        return None
-
-
 def active_frames(
     replay:      ParsedReplay,
-    team_size:   int | None = None,
-    metadata:    dict | None = None,
-    diagnostics: list | None = None
+    team_size:   int,
+    metadata:    dict,
+    diagnostics: list
 ) -> list[list[tuple[ReplayFrame, dict]]]:
     times = replay.game_df["time"].to_numpy(dtype=np.float64) * 120.0
     periods = replay.analyzer["gameplay_periods"]
     segments: list[list[tuple[ReplayFrame, dict]]] = [[] for _ in periods]
 
     for index, view in period_replays(replay, team_size, metadata, diagnostics):
-        if view is None:
-            continue
-
         period = view.analyzer["gameplay_periods"][0]
         goal = period.get("goal_frame") is not None
 
@@ -260,49 +242,13 @@ def team_ordered_ids(cars: dict, ego_id: str) -> list[str]:
     )
 
 
-def _write_period_perspective(
-    samples:        list[tuple[ReplayFrame, dict]],
-    car_ids:        list[str],
-    team_size:      int,
-    ego_id:         str,
-    ego_team:       int,
-    winner:         int | None,
-    period:         int,
-    name:           str,
-    output_dir:     Path,
-    reconstruction: PeriodReconstruction
-) -> bool:
-    quality: dict = {}
-    result = parse_period(
-        samples, car_ids, team_size, ego_team, reconstruction, quality
-    )
-
-    if result is None:
-        return False
-
-    rows, metadata = result
-    metadata["ego_team"] = ego_team
-    metadata["winner_team"] = winner
-    metadata["ego_won"] = (
-        ego_team == winner if winner is not None else None
-    )
-
-    path = output_dir / f"{ego_id}-{period}-{name}.npy"
-    np.save(path, rows)
-
-    metadata["reconstruction"] = write_confidence(path, quality)
-    path.with_suffix(".json").write_text(json.dumps(metadata) + "\n")
-
-    return True
-
-
 def parse_replay(
     replay:          ParsedReplay,
     name:            str,
     output_dir:      Path,
-    team_size:       int | None = None,
-    source_metadata: dict | None = None,
-    diagnostics:     list | None = None
+    team_size:       int,
+    source_metadata: dict,
+    diagnostics:     list
 ) -> int:
     segments = active_frames(replay, team_size, source_metadata, diagnostics)
 
@@ -310,9 +256,6 @@ def parse_replay(
         return 0
 
     first = next(frames[0][0] for frames in segments if frames)
-
-    if team_size is None:
-        team_size = len(first.state.cars) // 2
 
     n_cars = layout.team_car_count(team_size)
 
@@ -323,39 +266,30 @@ def parse_replay(
     ):
         raise ValueError(f"replay does not have {team_size} cars per team")
 
-    winner = winning_team(getattr(replay, "metadata", {}))
-
-    native = {
-        period: PeriodReconstruction.build(replay, samples)
-        for period, samples in enumerate(segments)
-        if len(samples) >= 2
-    }
-
     written = 0
 
     for period, samples in enumerate(segments):
-        if not samples or period not in native:
+        if len(samples) < 2:
             continue
 
         cars = samples[0][0].state.cars
-        reconstruction = native[period]
+        reconstruction = PeriodReconstruction.build(replay, samples)
 
         for ego_id, ego in cars.items():
             car_ids = team_ordered_ids(cars, ego_id)
-            written += int(
-                _write_period_perspective(
-                    samples,
-                    car_ids,
-                    team_size,
-                    ego_id,
-                    ego.team_num,
-                    winner,
-                    period,
-                    name,
-                    output_dir,
-                    reconstruction
-                )
+            result = parse_period(
+                samples, car_ids, team_size, ego.team_num, reconstruction
             )
+
+            if result is None:
+                continue
+
+            rows, metadata, quality = result
+            path = output_dir / f"{ego_id}-{period}-{name}.npy"
+            np.save(path, rows)
+            metadata["reconstruction"] = write_confidence(path, quality)
+            write_json(path.with_suffix(".json"), metadata)
+            written += 1
 
     return written
 
@@ -365,10 +299,9 @@ def parse_period(
     car_ids:        list[str],
     team_size:      int,
     ego_team:       int,
-    reconstruction: PeriodReconstruction,
-    quality:        dict
-) -> tuple[np.ndarray, dict] | None:
-    if not samples or any(
+    reconstruction: PeriodReconstruction
+) -> tuple[np.ndarray, dict, dict] | None:
+    if any(
         car_id not in frame.state.cars
         for frame, _ in samples
         for car_id in car_ids
@@ -399,11 +332,9 @@ def parse_period(
     last = samples[-1][0].state
     terminal = bool(getattr(last, "goal_scored", False))
 
-    rows, diagnostics = reconstruction.resample(
+    rows, quality = reconstruction.resample(
         samples, rows, car_ids, terminal, ego_team
     )
-
-    quality.update(diagnostics)
 
     if not np.isfinite(rows).all():
         return None
@@ -420,22 +351,21 @@ def parse_period(
         raise ValueError("goal frame has no valid scoring team")
 
     metadata = {
-        "frameskip":       layout.PARSED_FRAMESKIP,
-        "team_size":       team_size,
-        "goal_terminal":   terminal,
-        "terminal_reason": "goal" if terminal else "unknown",
-        "goal_outcome":    outcome
+        "frameskip":     layout.PARSED_FRAMESKIP,
+        "team_size":     team_size,
+        "ego_team":      ego_team,
+        "goal_terminal": terminal,
+        "goal_outcome":  outcome
     }
 
-    return (rows, metadata)
+    return rows, metadata, quality
 
 
 def is_parsed(
     report_path:    Path,
     output_dir:     Path,
     checksum:       str,
-    decoder_sha256: str | None,
-    reconstruction: str
+    decoder_sha256: str
 ) -> bool:
     """Whether a finished report still matches its raw replay and outputs."""
     if not report_path.exists():
@@ -454,7 +384,7 @@ def is_parsed(
             raise ValueError("parsed replay changed")
 
     return (
-        report["reconstruction"] == reconstruction
+        report["reconstruction"] == VERSION
         and report.get("decoder_sha256") == decoder_sha256
     )
 
@@ -462,25 +392,19 @@ def is_parsed(
 def _parse_record(
     record:         dict,
     output_dir:     Path,
-    reconstruction: str,
-    carball_path:   Path | None
+    carball_path:   Path,
+    decoder_sha256: str
 ) -> str:
     path = Path(record["raw"])
     uid = record["id"]
     report_path = output_dir / "reports" / f"{uid}.json"
 
     checksum = file_sha256(path)
-    decoder_sha256 = file_sha256(carball_path) if carball_path else None
 
-    if is_parsed(
-        report_path, output_dir, checksum, decoder_sha256, reconstruction
-    ):
+    if is_parsed(report_path, output_dir, checksum, decoder_sha256):
         return "skipped"
 
     replay = load_replay(path, carball_path)
-
-    if replay is None:
-        return "failed to load"
 
     diagnostics: list = []
 
@@ -489,9 +413,9 @@ def _parse_record(
             replay,
             uid,
             Path(temporary),
-            record.get("team_size"),
-            source_metadata=record.get("provenance", {}).get("metadata"),
-            diagnostics=diagnostics
+            record["team_size"],
+            record["provenance"]["metadata"],
+            diagnostics
         )
 
         if not written:
@@ -504,7 +428,7 @@ def _parse_record(
         {
             "id":                 uid,
             "status":             "done",
-            "reconstruction":     reconstruction,
+            "reconstruction":     VERSION,
             "decoder_sha256":     decoder_sha256,
             "period_adjustments": diagnostics,
             "identity":           {"raw_sha256": checksum},
@@ -516,19 +440,12 @@ def _parse_record(
 
 
 def parse_path(job: tuple) -> tuple[str, str]:
-    record, output_path, *options = job
-    reconstruction = options[0] if options else VERSION
-    carball_path = options[1] if len(options) > 1 else None
-    name = Path(record["raw"]).name
+    name = Path(job[0]["raw"]).name
 
     try:
-        status = _parse_record(
-            record, Path(output_path), reconstruction, carball_path
-        )
-
-        return (name, status)
+        return name, _parse_record(*job)
     except Exception as error:
-        return (name, f"failed ({type(error).__name__}: {error})")
+        return name, f"failed ({type(error).__name__}: {error})"
 
 
 def publish_exports(temporary: Path, output_dir: Path) -> list[dict]:
@@ -548,26 +465,15 @@ def publish_exports(temporary: Path, output_dir: Path) -> list[dict]:
     return files
 
 
-def parse(
-    output_dir:     Path,
-    workers:        int = 4,
-    reconstruction: str = VERSION,
-    carball_path:   Path | None = None
-) -> None:
+def parse(output_dir: Path, carball_path: Path, workers: int) -> None:
     """Parse every raw replay in a corpus's manifest into parsed/ and reports/."""
-    if reconstruction != VERSION:
-        raise ValueError(f"unsupported reconstruction: {reconstruction}")
-
     (output_dir / "parsed").mkdir(exist_ok=True)
     (output_dir / "reports").mkdir(exist_ok=True)
 
     records = json.loads((output_dir / "manifest.json").read_text())["records"]
 
-    jobs = [
-        (record, output_dir, reconstruction, carball_path)
-        for record in records
-    ]
-
+    decoder_sha256 = file_sha256(carball_path)
+    jobs = [(record, output_dir, carball_path, decoder_sha256) for record in records]
     failures = []
 
     with (
@@ -604,12 +510,10 @@ def main() -> None:
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
 
-    parse(
-        output_dir=REPLAYS_DIR / args.config.stem,
-        workers=args.workers,
-        reconstruction=config["reconstruction"],
-        carball_path=args.carball_path
-    )
+    if config["reconstruction"] != VERSION:
+        parser.error(f"expected {VERSION} reconstruction")
+
+    parse(REPLAYS_DIR / args.config.stem, args.carball_path, args.workers)
 
 
 if __name__ == "__main__":

@@ -1,304 +1,251 @@
-from __future__ import annotations
-
 import logging
+import math
 from argparse import Namespace
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import torch
+import triton
+from torch.nn import functional as F
 
-from replays.dataset import ExpertDataset
-from training.disc_fast import (
-    FastDuelDiscriminatorEngine,
-    supports_fast_discriminator,
-)
-from training.discriminator import (
-    Discriminator,
-    adapt_window_state,
-    balanced_pair_batch,
-    check_discriminator_state,
-    create_target_discriminator,
-)
-from training.imitation import (
-    TransitionPairs,
-    compile_discriminator_functions,
-    generated_training_indices,
-    imitation_rewards,
-    update_discriminator,
-)
-from training.schedules import schedule_discriminator_learning_rate
-from training.tensors import autocast
+from replays.dataset import ExpertDataset, split_expert_matches
+from replays.layout import BALL_SIZE, CAR_SIZE, team_scene_size
+from replays.results import winning_perspectives
+from training.disc_fast import DiscriminatorEngine, pack_weights
+from training.discriminator import Discriminator
+from training.kernels import gather_rollout_windows, require_finite
+from training.rollout import Rollout
 
-if TYPE_CHECKING:
-    from carl.gymnasium import CARLTorchVectorEnv
-
-    from training.rollout import Rollout
+SCENE_SIZE = team_scene_size(1)
+DEMO = slice(BALL_SIZE + 17, SCENE_SIZE, CAR_SIZE)
 
 
-def expert_dataset(
-    args:        Namespace,
-    device:      torch.device,
-    **overrides: Any
-) -> ExpertDataset:
-    options = {
-        "frameskip":        args.frameskip * args.discriminator_decision_stride,
-        "seed":             args.seed,
-        "window_length":    args.discriminator_window_length,
-        "holdout_fraction": args.discriminator_holdout_fraction,
-        "unknown_results":  args.discriminator_unknown_results,
-        "cache":            args.replay_cache,
-        "storage_dtype":    (
-            torch.float16
-            if getattr(args, "bf16", False) and device.type == "cuda"
-            else torch.float32
+class Windows:
+
+    def __init__(self, rollout: Rollout, stride: int, length: int) -> None:
+        self.rollout = rollout
+        self.stride = stride
+        self.length = length
+        self.span = stride * (length - 1)
+        agents = rollout.observations.shape[1]
+        self.prefix = rollout.observations.new_full(
+            (self.span - 1, agents, SCENE_SIZE), float("nan")
         )
-    }
+        self.prefix_dones = rollout.dones.new_zeros(self.prefix.shape[:2])
 
-    return ExpertDataset(
-        args.replay_dir,
-        args.team_size,
-        device,
-        **{**options, **overrides}
-    )
+    def finish(self, observation: torch.Tensor) -> torch.Tensor:
+        rollout = self.rollout
+        self.last = observation[:, :SCENE_SIZE].contiguous()
+        boundaries = torch.cat((self.prefix_dones, rollout.dones))
+        self.counts = F.pad(boundaries.cumsum(0, dtype=torch.int32), (0, 0, 1, 0))
+
+        # A demo or respawn changes the car's identity within the window.
+        obs = rollout.observations
+        history = torch.cat((self.prefix[..., DEMO], obs[..., DEMO]))
+        successor = torch.cat((obs[1:, :, DEMO], self.last[None, :, DEMO]))
+        slot = rollout.done_slot
+        final = rollout.done_obs[:, DEMO][slot.clamp_min(0)]
+        demo = torch.where((slot >= 0)[..., None], final, successor) > 0.5
+        live = ~rollout.terminated
+        end = self.counts[self.span - 1:-1]
+
+        for offset in range(0, self.span, self.stride):
+            batch = slice(offset, offset + len(live))
+            previous = history[batch]
+            same = (self.counts[batch] == end) & ~torch.isnan(previous[..., 0])
+            changed = ((previous > 0.5) != demo).any(-1)
+            live &= ~(same & changed)
+
+        return live.flatten()
+
+    def pairs(self, indices: torch.Tensor) -> torch.Tensor:
+        rollout = self.rollout
+        frames = self.prefix.new_empty(len(indices), self.length, SCENE_SIZE)
+
+        gather_rollout_windows[(len(indices),)](
+            self.prefix, rollout.observations, self.last,
+            rollout.done_obs, rollout.done_slot, self.counts, indices, frames,
+            *rollout.observations.shape, len(self.prefix), self.stride,
+            WINDOW=self.length, SCENE=SCENE_SIZE,
+            BLOCK_S=triton.next_power_of_2(SCENE_SIZE), num_warps=2
+        )
+
+        return frames
+
+    def carry(self) -> None:
+        size = len(self.prefix)
+
+        if not size:
+            return
+
+        scenes = self.rollout.observations[..., :SCENE_SIZE]
+        dones = self.rollout.dones
+
+        if size > len(scenes):
+            scenes = torch.cat((self.prefix, scenes))
+            dones = torch.cat((self.prefix_dones, dones))
+
+        self.prefix.copy_(scenes[-size:])
+        self.prefix_dones.copy_(dones[-size:])
+
+
+def forward_kl_rewards(
+    logits: torch.Tensor,
+    cap:    float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    limit = math.log(cap)
+    odds = logits.float().clamp_max(limit).exp().clamp_max(cap)
+
+    return (odds - 1).mean(-1), logits > limit
 
 
 class Imitation:
 
-    def __init__(self, args: Namespace, env: CARLTorchVectorEnv) -> None:
+    def __init__(
+        self,
+        args:    Namespace,
+        rollout: Rollout,
+        paths:   list[Path],
+        model:   Discriminator,
+        payload: dict[str, Any] | None
+    ) -> None:
         self.args = args
-        self.experts = expert_dataset(args, env.device)
+        device = rollout.observations.device
+        stride = args.discriminator_decision_stride
+        length = model.window_length
+        self.windows = Windows(rollout, stride, length)
 
+        fraction = args.discriminator_holdout_fraction
+        train, holdout = split_expert_matches(winning_perspectives(paths), fraction)
+        spacing = args.frameskip * stride
+        self.experts = ExpertDataset(
+            train, device, spacing, length, args.seed, args.replay_cache
+        )
         logging.info("Expert windows: %s.", f"{len(self.experts.ends):,}")
-
         self.holdout = None
 
-        if args.discriminator_holdout_fraction:
-            self.holdout = expert_dataset(
-                args,
-                env.device,
-                frame_limit=max(
-                    100_000, args.discriminator_holdout_samples * 16
-                ),
-                seed=args.seed + 1,
-                holdout=True
+        if fraction:
+            self.holdout = ExpertDataset(
+                holdout, device, spacing, length, args.seed + 1, args.replay_cache,
+                frame_limit=max(100_000, args.discriminator_holdout_samples * 16)
             )
 
-            logging.info(
-                "Holdout expert windows: %s.", f"{len(self.holdout.ends):,}"
-            )
-        elif args.resume:
-            logging.warning("Checkpoint has no unseen expert holdout.")
-
-        self.discriminator = Discriminator(args, env.n_cars).to(env.device)
-
+        self.model = model
         self.optimizer = torch.optim.Adam(
-            self.discriminator.parameters(),
-            lr=args.discriminator_learning_rate,
-            fused=True
+            model.parameters(), lr=args.discriminator_learning_rate, fused=True
         )
 
-        self.target = create_target_discriminator(self.discriminator, args)
+        if payload:
+            model.load_state_dict(payload["discriminator"])
+            self.optimizer.load_state_dict(payload["discriminator_optimizer"])
+            self.experts.load_state_dict(payload["imitation_state"]["experts"])
 
-    def restore(self, payload: dict[str, Any]) -> None:
-        old_window = payload["config"]["discriminator_window_length"]
-        new_window = self.args.discriminator_window_length
-        resized = old_window != new_window
-
-        saved, reshaped = payload["discriminator"], set()
-        target_saved = payload["target_discriminator"]
-
-        if resized:
-            saved, reshaped = adapt_window_state(
-                saved, self.discriminator, old_window
-            )
-
-            if self.target is not None:
-                target_saved, _ = adapt_window_state(
-                    target_saved,
-                    self.target,
-                    old_window,
-                    "target discriminator"
-                )
-
-            logging.info(
-                "Discriminator window %s -> %s frames: carried every layer, "
-                "remapped %s; their Adam moments restart.",
-                old_window,
-                new_window,
-                ", ".join(sorted(reshaped))
-            )
-        else:
-            check_discriminator_state(saved, self.discriminator)
-
-            if self.target is not None:
-                check_discriminator_state(
-                    target_saved, self.target, "target discriminator"
-                )
-
-        self.discriminator.load_state_dict(saved)
-        self.optimizer.load_state_dict(payload["discriminator_optimizer"])
-
-        # Saved moments for a reshaped weight have the old shape: start over.
-        parameters = dict(self.discriminator.named_parameters())
-
-        for key in reshaped:
-            self.optimizer.state.pop(parameters[key], None)
-
-        if self.target is not None:
-            self.target.load_state_dict(target_saved)
-
-        self.experts.load_state_dict(payload["imitation_state"]["experts"])
-
-    def start(
-        self,
-        observation: torch.Tensor,
-        payload:     dict[str, Any] | None,
-        rollout:     Rollout | None = None
-    ) -> None:
-        if payload is not None:
-            self.restore(payload)
-
-        learning_rate = self.args.discriminator_learning_rate
-        self.optimizer.param_groups[0]["lr"] = learning_rate
-
-        self.fast_engine: FastDuelDiscriminatorEngine | None = None
-
-        if supports_fast_discriminator(self.discriminator, self.args):
-            self.fast_engine = FastDuelDiscriminatorEngine(
-                self.discriminator,
-                self.optimizer,
-                self.target,
-                self.args
-            )
-            self.functions = None
-        else:
-            self.functions = compile_discriminator_functions(
-                self.discriminator,
-                self.target,
-                self.args
-            )
-
-        self.scenes = TransitionPairs.from_args(
-            self.args, observation, rollout=rollout
-        )
-
-    def schedule(self, step: int) -> float:
-        return schedule_discriminator_learning_rate(
-            self.optimizer, self.args, step
-        )
-
-    def update(self, rollout: Rollout) -> dict[str, float]:
-        indices = generated_training_indices(rollout, self.scenes)
-
-        if self.fast_engine is not None:
-            metrics = self.fast_engine.update(
-                self.experts, self.scenes, indices
-            )
-            metrics.update(
-                self.fast_engine.score_rewards(self.scenes, rollout)
-            )
-
-            return metrics
-
-        metrics = update_discriminator(
-            self.discriminator,
-            self.optimizer,
-            self.experts,
-            self.scenes,
-            indices,
-            self.args,
-            self.target,
-            self.functions.loss,
-            self.functions.batch
-        )
-
-        metrics.update(
-            imitation_rewards(
-                self.functions.reward_model,
-                self.scenes,
-                rollout,
-                self.args,
-                self.functions.noise
-            )
-        )
-
-        return metrics
+        self.engine = DiscriminatorEngine(args, model, self.optimizer)
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "discriminator":           self.discriminator.state_dict(),
+            "discriminator":           self.model.state_dict(),
             "discriminator_optimizer": self.optimizer.state_dict(),
-            "target_discriminator":    (
-                self.target.state_dict() if self.target is not None else None
-            ),
             "imitation_state":         {"experts": self.experts.state_dict()}
         }
 
-    def _evaluate_holdout_model(
+    def train(self, indices: torch.Tensor) -> float:
+        if not len(indices):
+            return 0.0
+
+        order = indices[torch.randperm(len(indices), device=indices.device)]
+        batches = order.split(self.args.discriminator_batch_size)
+        total = torch.zeros((), device=indices.device)
+        self.engine.found_inf.zero_()
+
+        for batch in batches:
+            generated = self.windows.pairs(batch)
+            expert = self.experts.sample(len(batch))
+            total += self.engine.step(generated, expert)
+
+        if self.engine.found_inf.item():
+            raise FloatingPointError("non-finite discriminator loss/gradients")
+
+        return (total / len(batches)).item()
+
+    def score(self, live: torch.Tensor) -> dict[str, float]:
+        args = self.args
+        weights = pack_weights(self.model)
+        rewards = self.windows.rollout.rewards.flatten()
+        size = args.discriminator_inference_microbatch_size
+        raw_sum = rewards.new_zeros(())
+        capped = rewards.new_zeros(())
+        count = live.sum().clamp_min(1)
+
+        for start in range(0, len(rewards), size):
+            stop = min(start + size, len(rewards))
+            indices = torch.arange(start, stop, device=rewards.device)
+            logits = self.engine.score(self.windows.pairs(indices), weights)
+            values, over = forward_kl_rewards(logits, args.discriminator_ratio_cap)
+            valid = live[start:stop]
+            raw = values.masked_fill(~valid, 0)
+            rewards[start:stop].copy_(raw)
+            raw_sum += raw.sum()
+            capped += (over & valid[:, None]).sum()
+
+        rewards.sub_(live * (raw_sum / count)).mul_(args.imitation_reward_weight)
+        require_finite(rewards, "GAIfO rewards")
+
+        return {
+            "gaifo/raw_reward":      (raw_sum / (len(rewards) * args.frameskip)).item(),
+            "gaifo/capped_fraction": (capped / (count * len(self.model.names))).item()
+        }
+
+    @torch.no_grad()
+    def update(
         self,
-        name:  str,
-        model: Discriminator,
-        pairs: torch.Tensor,
-        count: int
+        observation: torch.Tensor,
+        fraction:    float,
+        checkpoint:  bool
     ) -> dict[str, float]:
-        size = self.args.discriminator_inference_microbatch_size
-        outputs = []
+        start = self.args.discriminator_learning_rate
+        rate = start + fraction * (self.args.discriminator_learning_rate_end - start)
+        self.optimizer.param_groups[0]["lr"].fill_(rate)
 
-        for batch in pairs.split(size):
-            with autocast(batch.device, self.args.bf16):
-                outputs.append(model(batch).float())
+        live = self.windows.finish(observation)
+        indices = live.nonzero().flatten()
+        metrics = {
+            "gaifo/learning_rate": rate,
+            "gaifo/loss":          self.train(indices)
+        }
+        metrics.update(self.score(live))
 
-        logits = torch.cat(outputs)
-        generated_logits, expert_logits = logits[:count], logits[count:]
-        metrics: dict[str, float] = {}
+        if checkpoint and self.holdout is not None and len(indices):
+            metrics.update(self.holdout_metrics(indices))
 
-        for index, head in enumerate(model.names):
-            prefix = f"gaifo/holdout/{name}/{head}"
-
-            gen = generated_logits[:, index]
-            exp = expert_logits[:, index]
-            gen_acc = (gen < 0).float().mean()
-            exp_acc = (exp >= 0).float().mean()
-
-            metrics[f"{prefix}/generated_accuracy"] = gen_acc.item()
-            metrics[f"{prefix}/expert_accuracy"] = exp_acc.item()
-            metrics[f"{prefix}/balanced_accuracy"] = (
-                (gen_acc + exp_acc) / 2
-            ).item()
-            metrics[f"{prefix}/generated_logit"] = gen.mean().item()
-            metrics[f"{prefix}/expert_logit"] = exp.mean().item()
+        self.windows.carry()
 
         return metrics
 
-    @torch.no_grad()
-    def holdout_metrics(self, rollout: Rollout) -> dict[str, float]:
-        if self.holdout is None:
-            return {}
-
-        indices = generated_training_indices(rollout, self.scenes)
+    def holdout_metrics(self, indices: torch.Tensor) -> dict[str, float]:
         count = min(len(indices), self.args.discriminator_holdout_samples)
-
-        if not count:
-            return {}
-
-        selection = torch.arange(count, device=indices.device)
-        selection = selection * len(indices) // count
-
-        generated = self.scenes.pairs(indices[selection])
-
+        selection = torch.arange(count, device=indices.device) * len(indices) // count
+        generated = self.windows.pairs(indices[selection])
         self.holdout.generator.manual_seed(self.args.seed + 1)
+        expert = self.holdout.sample(count).float()
+        expert.masked_fill_(torch.isnan(generated[..., :1]), float("nan"))
+        pairs = torch.cat((generated, expert))
+        size = self.args.discriminator_inference_microbatch_size
 
-        expert = self.holdout.sample(count)
-        pairs = balanced_pair_batch(generated, expert)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = torch.cat([self.model(batch).float() for batch in pairs.split(size)])
 
         metrics = {"gaifo/holdout/samples_per_class": float(count)}
-        models = {"online": self.discriminator}
 
-        if self.target is not None:
-            models["target"] = self.target
-
-        for name, model in models.items():
-            metrics.update(
-                self._evaluate_holdout_model(name, model, pairs, count)
-            )
+        for index, name in enumerate(self.model.names):
+            prefix = f"gaifo/holdout/online/{name}"
+            gen, exp = logits[:, index].chunk(2)
+            gen_acc = (gen < 0).float().mean()
+            exp_acc = (exp >= 0).float().mean()
+            metrics[f"{prefix}/generated_accuracy"] = gen_acc.item()
+            metrics[f"{prefix}/expert_accuracy"] = exp_acc.item()
+            metrics[f"{prefix}/balanced_accuracy"] = ((gen_acc + exp_acc) / 2).item()
+            metrics[f"{prefix}/generated_logit"] = gen.mean().item()
+            metrics[f"{prefix}/expert_logit"] = exp.mean().item()
 
         return metrics

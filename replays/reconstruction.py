@@ -666,7 +666,7 @@ class PeriodReconstruction:
             "fresh_counts": np.asarray([
                 len(self.tracks[key].ticks) for key in ids
             ]),
-            "native_rows": np.asarray(len(self.ticks))
+            "native_rows":  np.asarray(len(self.ticks))
         }
 
         return (rows, quality)

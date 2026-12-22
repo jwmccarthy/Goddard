@@ -1,7 +1,6 @@
 import hashlib
 import json
 from pathlib import Path
-from typing import TypeVar
 
 import numpy as np
 import torch
@@ -11,9 +10,6 @@ from replays.cache import ReplayTensorCache
 from replays.confidence import load_confidence
 from replays.quality import motion_discontinuities
 from replays.reconstruction import SUPPORTED_VERSIONS
-from replays.results import winning_perspectives
-
-FrameArray = TypeVar("FrameArray", np.ndarray, torch.Tensor)
 
 
 def split_expert_matches(
@@ -35,57 +31,29 @@ def split_expert_matches(
     return train, holdout
 
 
-def parsed_directory(directory: str | Path) -> Path:
-    directory = Path(directory)
+def replay_paths(directory: Path, team_size: int) -> list[Path]:
+    if (directory / "parsed").is_dir():
+        directory = directory / "parsed"
 
-    return directory / "parsed" if (directory / "parsed").is_dir() else directory
-
-
-def replay_paths(
-    directory: str | Path,
-    team_size: int | None = None
-) -> tuple[int, list[Path]]:
-    """Select one match format from parsed row layouts."""
-    directory = parsed_directory(directory)
-
-    widths = {
-        layout.team_replay_row_size(size): size for size in layout.TEAM_SIZES
-    }
-
-    groups: dict[int, list[Path]] = {}
+    width = layout.team_replay_row_size(team_size)
+    paths = []
 
     for path in sorted(directory.rglob("*.npy")):
         rows = np.load(path, mmap_mode="r", allow_pickle=False)
-        size = widths.get(rows.shape[1]) if rows.ndim == 2 else None
 
-        if size is not None and len(rows):
-            groups.setdefault(size, []).append(path)
+        if rows.ndim == 2 and rows.shape[1] == width and len(rows):
+            paths.append(path)
 
-    if team_size is None:
-        if len(groups) > 1:
-            formats = ", ".join(f"{size}v{size}" for size in sorted(groups))
+    if not paths:
+        raise ValueError(f"no parsed {team_size}v{team_size} replays in {directory}")
 
-            raise ValueError(
-                f"mixed replay formats ({formats}); select --team-size"
-            )
-
-        team_size = next(iter(groups), None)
-
-    if team_size not in groups:
-        requested = "" if team_size is None else f" for {team_size}v{team_size}"
-
-        raise ValueError(f"no parsed replays{requested} in {directory}")
-
-    return team_size, groups[team_size]
+    return paths
 
 
-def stationary_kickoff_frames(scene: FrameArray, n_cars: int) -> FrameArray:
-    """Identify still kickoff poses; pose alone does not imply a countdown."""
-
-    array = scene.new_tensor if isinstance(scene, torch.Tensor) else np.array
-    position_scale = array(layout.POSITION_SCALE)
+def stationary_kickoff_frames(scene: np.ndarray, n_cars: int) -> np.ndarray:
+    position_scale = np.array(layout.POSITION_SCALE)
     ball_position = scene[..., :3] * position_scale
-    ball_spawn = array([0.0, 0.0, 92.75])
+    ball_spawn = np.array([0.0, 0.0, 92.75])
 
     ball_still = (
         (abs(ball_position - ball_spawn) <= 5).all(-1)
@@ -100,7 +68,7 @@ def stationary_kickoff_frames(scene: FrameArray, n_cars: int) -> FrameArray:
     )
 
     positions = cars[..., :3] * position_scale
-    spawns = array([[2048.0, 2560.0], [256.0, 3840.0], [0.0, 4608.0]])
+    spawns = np.array([[2048.0, 2560.0], [256.0, 3840.0], [0.0, 4608.0]])
     at_spawn = (abs(abs(positions[..., None, :2]) - spawns) <= 5)
     at_spawn = at_spawn.all(-1).any(-1)
 
@@ -116,15 +84,11 @@ def stationary_kickoff_frames(scene: FrameArray, n_cars: int) -> FrameArray:
 
 def replay_pairs(
     path:          Path,
-    team_size:     int,
     stride:        int,
     limit:         int | None,
-    window_length: int = 2
+    window_length: int
 ) -> tuple[np.ndarray, np.ndarray] | None:
     rows = np.load(path, mmap_mode="r", allow_pickle=False)
-
-    if rows.ndim != 2 or rows.shape[1] != layout.team_replay_row_size(team_size):
-        return None
 
     metadata = path.with_suffix(".json")
     meta = json.loads(metadata.read_text())
@@ -138,14 +102,10 @@ def replay_pairs(
     if count <= span:
         return None
 
-    scene_size = layout.team_scene_size(team_size)
-    n_cars = layout.team_car_count(team_size)
+    scene_size = layout.team_scene_size(1)
     scene = np.array(rows[:count, :scene_size], dtype=np.float32)
 
-    demoed = (
-        scene[:, layout.BALL_SIZE + 17 : scene_size : layout.CAR_SIZE] > 0.5
-    )
-    demoed = demoed.any(-1)
+    demoed = (scene[:, layout.BALL_SIZE + 17::layout.CAR_SIZE] > 0.5).any(-1)
     affected = demoed | np.concatenate(([False], demoed[:-1]))
 
     discontinuity = rows[:count, -1] > 0.5
@@ -153,21 +113,21 @@ def replay_pairs(
     if affected.any():
         # Existing replay files may flag frozen demo physics as bad motion.
         checked = motion_discontinuities(
-            rows[:count, :-1], n_cars, layout.PARSED_FRAMESKIP
+            rows[:count, :-1], 2, layout.PARSED_FRAMESKIP
         )
 
         discontinuity &= ~affected | checked
 
     bad = ~np.isfinite(scene).all(-1) | (rows[:count, -2] > 0.5)
     bad |= discontinuity
-    bad |= stationary_kickoff_frames(scene, n_cars)
+    bad |= stationary_kickoff_frames(scene, 2)
 
     version = meta["reconstruction"]["version"]
 
     if version not in SUPPORTED_VERSIONS:
         raise ValueError(f"unsupported replay reconstruction: {path}")
 
-    quality = load_confidence(path, len(rows), n_cars, version)
+    quality = load_confidence(path, len(rows), 2, version)
     bad |= quality["unsafe"][:count].any(1)
 
     if meta["goal_terminal"] and count == len(rows):
@@ -200,22 +160,16 @@ def _expert_cache(paths: list[Path], recipe: dict) -> ReplayTensorCache:
 
 
 class ExpertDataset:
-    """Strided scene windows that never cross resets or invalid rows."""
 
     def __init__(
         self,
-        directory:        str | Path,
-        team_size:        int,
-        device:           torch.device | str,
-        frameskip:        int,
-        frame_limit:      int | None = None,
-        seed:             int = 0,
-        window_length:    int = 2,
-        holdout_fraction: float = 0.0,
-        holdout:          bool = False,
-        cache:            bool = False,
-        unknown_results:  bool = False,
-        storage_dtype:    torch.dtype | None = None
+        paths:         list[Path],
+        device:        torch.device,
+        frameskip:     int,
+        window_length: int,
+        seed:          int,
+        cache:         bool,
+        frame_limit:   int | None = None
     ) -> None:
         if frameskip < 1 or frameskip % layout.PARSED_FRAMESKIP:
             raise ValueError("discriminator spacing must match replay cadence")
@@ -224,42 +178,26 @@ class ExpertDataset:
         self.window_length = window_length
         self.span = self.stride * (window_length - 1)
 
-        target = torch.device(device)
-        frame_dtype = storage_dtype if storage_dtype is not None else torch.float32
-
-        _, paths = replay_paths(directory, team_size)
-        paths = winning_perspectives(
-            paths, parsed_directory(directory), unknown=unknown_results
-        )
-
-        if holdout_fraction:
-            train, reserved = split_expert_matches(paths, holdout_fraction)
-            paths = reserved if holdout else train
-
         if not paths:
-            raise ValueError(f"no eligible expert replay perspectives in {directory}")
+            raise ValueError("no won points in expert replay split")
 
         if frame_limit is not None:
             np.random.default_rng(seed).shuffle(paths)
 
         recipe = {
-            "team_size":        team_size,
-            "frameskip":        frameskip,
-            "frame_limit":      frame_limit,
-            "seed":             seed,
-            "window_length":    window_length,
-            "holdout_fraction": holdout_fraction,
-            "holdout":          holdout,
-            "unknown_results":  unknown_results
+            "frameskip":     frameskip,
+            "frame_limit":   frame_limit,
+            "seed":          seed,
+            "window_length": window_length
         }
         store = _expert_cache(paths, recipe) if cache else None
         data = store.load() if store is not None else None
 
         if data is None:
-            chunks, ends = self.load_pairs(paths, team_size, frame_limit)
+            chunks, ends = self.load_pairs(paths, frame_limit)
 
             if not chunks:
-                raise ValueError(f"no valid discriminator windows in {directory}")
+                raise ValueError("no valid discriminator windows in expert replay split")
 
             data = {
                 "frames": torch.from_numpy(np.concatenate(chunks)),
@@ -269,23 +207,18 @@ class ExpertDataset:
             if store is not None:
                 store.save(data)
 
-        end_dtype = (
-            torch.int32
-            if target.type == "cuda" and len(data["frames"]) < 2**31
-            else torch.int64
-        )
+        end_dtype = torch.int32 if len(data["frames"]) < 2**31 else torch.int64
 
-        self.frames = data["frames"].to(device=target, dtype=frame_dtype)
-        self.ends = data["ends"].to(device=target, dtype=end_dtype)
+        self.frames = data["frames"].to(device=device, dtype=torch.float16)
+        self.ends = data["ends"].to(device=device, dtype=end_dtype)
         self.offsets = torch.arange(
-            -self.span, 1, self.stride, dtype=end_dtype, device=target
+            -self.span, 1, self.stride, dtype=end_dtype, device=device
         )
-        self.generator = torch.Generator(device=target).manual_seed(seed)
+        self.generator = torch.Generator(device=device).manual_seed(seed)
 
     def load_pairs(
         self,
         paths:       list[Path],
-        team_size:   int,
         frame_limit: int | None
     ) -> tuple[list[np.ndarray], list[np.ndarray]]:
         chunks, ends = [], []
@@ -297,13 +230,7 @@ class ExpertDataset:
             if remaining is not None and remaining <= self.span:
                 break
 
-            result = replay_pairs(
-                path,
-                team_size,
-                self.stride,
-                remaining,
-                self.window_length
-            )
+            result = replay_pairs(path, self.stride, remaining, self.window_length)
 
             if result is None:
                 continue
@@ -316,7 +243,7 @@ class ExpertDataset:
 
         return chunks, ends
 
-    def sample_raw(self, count: int) -> torch.Tensor:
+    def sample(self, count: int) -> torch.Tensor:
         choices = torch.randint(
             len(self.ends),
             (count,),
@@ -329,15 +256,8 @@ class ExpertDataset:
 
         return self.frames[indices]
 
-    def sample(self, count: int) -> torch.Tensor:
-        batch = self.sample_raw(count)
-
-        return batch.float() if batch.dtype != torch.float32 else batch
-
     def state_dict(self) -> dict[str, torch.Tensor]:
-        return {
-            "train_rng": self.generator.get_state()
-        }
+        return {"train_rng": self.generator.get_state()}
 
     def load_state_dict(self, state: dict[str, torch.Tensor]) -> None:
         self.generator.set_state(state["train_rng"])

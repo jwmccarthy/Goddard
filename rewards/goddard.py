@@ -33,7 +33,6 @@ class GoddardWeights:
 
 
 class GoddardReward:
-    """Goddard's dense gameplay reward; goals and demos are zero-sum."""
 
     def __init__(
         self,
@@ -42,7 +41,6 @@ class GoddardReward:
         device:  torch.device,
         weights: GoddardWeights | None = None
     ) -> None:
-        self.n_cars = n_cars
         self.team_size = n_cars // 2
         self.weights = weights or GoddardWeights()
         self.last_touch = torch.zeros(
@@ -50,7 +48,6 @@ class GoddardReward:
         )
 
     def zero_sum(self, reward: torch.Tensor) -> torch.Tensor:
-        """Pay each team its own mean minus the other team's mean."""
         teams = reward.reshape(-1, 2, self.team_size).mean(-1, keepdim=True)
 
         return (teams - teams.flip(1)).expand(-1, -1, self.team_size).reshape_as(reward)
@@ -66,7 +63,7 @@ class GoddardReward:
         )
 
     @torch.no_grad()
-    def components(self, context: StepContext) -> dict[str, torch.Tensor]:
+    def __call__(self, context: StepContext) -> torch.Tensor:
         current, previous, events = context.current, context.previous, context.events
         weights = self.weights
         done = events.done[:, None]
@@ -92,7 +89,9 @@ class GoddardReward:
         lift = ((ball_height - BALL_RADIUS) / (CEILING_HEIGHT - 2 * BALL_RADIUS)).clamp(0, 1)
         aerial_touch = (touches & airborne) * lift
 
-        self.last_touch.copy_(torch.where(touches.any(-1, keepdim=True), touches, self.last_touch))
+        self.last_touch.copy_(
+            torch.where(touches.any(-1, keepdim=True), touches, self.last_touch)
+        )
         ceiling_hit = (events.ball.surface_entered & CEILING) != 0
         ceiling = self.last_touch & ceiling_hit[:, None]
         self.last_touch.masked_fill_(done, False)
@@ -117,19 +116,16 @@ class GoddardReward:
             & (current.car_position[..., 2] < 60)
         )
 
-        return {
-            "kickoff":      weights.kickoff * kickoff,
-            "speed_gain":   weights.speed_gain * speed_gain,
-            "speed_loss":   weights.speed_loss * speed_loss,
-            "boost_gain":   weights.boost_gain * boost_gain,
-            "ground_boost": -weights.ground_boost * ground_boost,
-            "aerial_touch": weights.aerial_touch * aerial_touch,
-            "ceiling":      -weights.ceiling * ceiling,
-            "flip_reset":   weights.flip_reset * flip_reset,
-            "goal":         self.zero_sum(goal),
-            "demo":         weights.demo * self.zero_sum(demo),
-            "upside_down":  -weights.upside_down * upside_down
-        }
-
-    def __call__(self, context: StepContext) -> torch.Tensor:
-        return sum(component.float() for component in self.components(context).values())
+        return (
+            weights.kickoff * kickoff
+            + weights.speed_gain * speed_gain
+            + weights.speed_loss * speed_loss
+            + weights.boost_gain * boost_gain
+            - weights.ground_boost * ground_boost
+            + weights.aerial_touch * aerial_touch
+            - weights.ceiling * ceiling
+            + weights.flip_reset * flip_reset
+            + self.zero_sum(goal)
+            + weights.demo * self.zero_sum(demo)
+            - weights.upside_down * upside_down
+        )
