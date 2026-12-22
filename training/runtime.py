@@ -18,6 +18,7 @@ from training.arguments import parse_arguments
 from training.checkpoints import restore, save_checkpoint
 from training.discriminator import Discriminator
 from training.gaifo import SCENE_SIZE, Imitation
+from training.game import GameMetrics
 from training.interaction import Interaction
 from training.kernels import require_finite
 from training.logging import configure_logging, progress_bar, run_directory
@@ -135,6 +136,7 @@ class TrainingRun:
             record_policy=interaction and args.features != "raw"
         )
         self.batch_size = self.rollout.rewards.numel()
+        self.game = GameMetrics(args, env.device)
         discriminator = None
 
         if gaifo:
@@ -188,7 +190,9 @@ class TrainingRun:
         self.optimizer.param_groups[0]["lr"].fill_(rate)
         self.discount.fill_(gamma ** self.scale)
 
-        self.observation = self.rollout.collect(self.env, self.ppo, self.observation)
+        self.observation = self.rollout.collect(
+            self.env, self.ppo, self.observation, self.game
+        )
         metrics = {
             "train/gamma":             gamma,
             "ppo/learning_rate":       rate,
@@ -206,6 +210,8 @@ class TrainingRun:
             metrics.update(self.ppo.update(entropy))
             rewards = self.rollout.rewards[:, :self.rollout.learner_agents]
             metrics["train/reward"] = rewards.mean().item() / args.frameskip
+
+        metrics.update(self.game.finish_rollout())
 
         if self.resets:
             metrics.update(self.resets.finish_rollout())

@@ -9,6 +9,7 @@ from carl.gymnasium import CARLTorchVectorEnv
 from training.kernels import capture_done_obs
 
 if TYPE_CHECKING:
+    from training.game import GameMetrics
     from training.ppo import PPO
 
 
@@ -97,7 +98,8 @@ class Rollout:
         self,
         env:         CARLTorchVectorEnv,
         ppo:         PPO,
-        observation: torch.Tensor
+        observation: torch.Tensor,
+        game:        GameMetrics
     ) -> torch.Tensor:
         self.done_count.zero_()
         self.done_slot.fill_(-1)
@@ -114,9 +116,11 @@ class Rollout:
                 self.action_masks[step].copy_(ppo.flags[:len(actions)])
 
             next_obs, reward, terminated, truncated, info = env.step(controls)
-            self.record_done(step, plain_tensor(info["final_obs"]), terminated, truncated)
-            self.rewards[step].copy_(reward)
             observation = plain_tensor(next_obs)
+            final = plain_tensor(info["final_obs"])
+            game.record(env.transition_car_touches, observation, final, terminated, truncated)
+            self.record_done(step, final, terminated, truncated)
+            self.rewards[step].copy_(reward)
 
         self.evaluate_timeouts(ppo)
 
