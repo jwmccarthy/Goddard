@@ -137,8 +137,9 @@ def add_interaction_arguments(parser: argparse.ArgumentParser) -> None:
         help="Fit and evaluate the predictor while keeping the policy frozen."
     )
     group.add_argument(
-        "--require-predictability", action=argparse.BooleanOptionalAction, default=True,
-        help="Start paired/levels PPO only after held-out pairs beat zero and shuffled draws."
+        "--require-predictability", action=argparse.BooleanOptionalAction, default=False,
+        help="Delay paired/levels PPO until held-out predictions beat zero and shuffled draws. "
+             "By default PPO and the encoder learn together from the first valid rollout."
     )
     add_options(parser, "interaction training", {
         "projection_seed":                 1,
