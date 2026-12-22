@@ -11,6 +11,7 @@ import torch
 
 from replays import layout
 from replays.cache import ReplayTensorCache
+from replays.dataset import replay_paths, split_expert_matches
 from replays.reconstruction import (
     ANGULAR,
     POSITION,
@@ -19,11 +20,7 @@ from replays.reconstruction import (
     NativeTrack,
     refresh_relative_fields,
 )
-from replays.results import (
-    infer_goal_outcome,
-    winning_perspectives,
-    winning_team,
-)
+from replays.results import infer_goal_outcome, winning_perspectives
 from replays.timing import (
     GRAVITY,
     Status,
@@ -31,6 +28,7 @@ from replays.timing import (
     joint_track_clock,
     shared_frame_clock,
 )
+from training.replay_resets import ReplayResetDataset, ReplayResetProvider
 
 
 def native_frame(position, velocity):
@@ -218,7 +216,34 @@ class ReconstructionIntegrationTests(unittest.TestCase):
             self.assertTrue(np.isfinite(rows).all())
 
 
+def write_clip(path: Path, y: float, velocity: float) -> Path:
+    rows = np.zeros((4, layout.team_replay_row_size(1)), dtype=np.float32)
+    rows[-1, 1] = y / layout.POSITION_SCALE[1]
+    rows[-1, 2] = 200.0 / layout.POSITION_SCALE[2]
+    rows[-1, 4] = velocity / layout.BALL_VELOCITY_SCALE
+    np.save(path, rows)
+    path.with_suffix(".json").write_text(json.dumps({"goal_outcome": None}))
+
+    return path
+
+
 class ReplayResultTests(unittest.TestCase):
+    def test_holdout_reserves_whole_matches(self):
+        paths = [
+            Path(f"{player}-{period}-match{match}.npy")
+            for match in range(100)
+            for player in ("blue", "orange")
+            for period in (1, 2)
+        ]
+        train, holdout = split_expert_matches(paths, 0.1)
+
+        self.assertTrue(train)
+        self.assertTrue(holdout)
+        self.assertEqual((train, holdout), split_expert_matches(paths, 0.1))
+        train_ids = {path.stem.split("-", 2)[2] for path in train}
+        holdout_ids = {path.stem.split("-", 2)[2] for path in holdout}
+        self.assertFalse(train_ids & holdout_ids)
+
     def test_winning_perspectives_selects_only_won_points(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -244,58 +269,60 @@ class ReplayResultTests(unittest.TestCase):
             for path, meta in metadata.items():
                 path.with_suffix(".json").write_text(json.dumps(meta))
 
-            expected = sorted([scored_won_match, scored_lost_match])
-            self.assertEqual(winning_perspectives(paths, root), expected)
-            self.assertEqual(
-                winning_perspectives(paths, root, unknown=True),
-                sorted(expected + [untagged])
+            self.assertCountEqual(
+                winning_perspectives(paths), [scored_won_match, scored_lost_match]
             )
 
     def test_infer_goal_outcome_recovers_clipped_goal_frames(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            width = layout.team_replay_row_size(1)
-
-            def write_clip(name: str, by: float, bvy: float) -> Path:
-                path = root / name
-                rows = np.zeros((4, width), dtype=np.float32)
-                rows[-1, 1] = by / layout.POSITION_SCALE[1]
-                rows[-1, 2] = 200.0 / layout.POSITION_SCALE[2]
-                rows[-1, 4] = bvy / layout.BALL_VELOCITY_SCALE
-                np.save(path, rows)
-                path.with_suffix(".json").write_text(
-                    json.dumps({"ego_won": False, "goal_outcome": None})
-                )
-                return path
-
-            scored = write_clip("a-0-m.npy", 5160.0, 1200.0)
-            scored_fast = write_clip("a-1-m.npy", 5020.0, 2500.0)
-            conceded = write_clip("b-0-m.npy", -5160.0, -1200.0)
-            midfield = write_clip("a-2-m.npy", 1000.0, 1500.0)
+            scored = write_clip(root / "a-0-m.npy", 5160.0, 1200.0)
+            scored_fast = write_clip(root / "a-1-m.npy", 5020.0, 2500.0)
+            conceded = write_clip(root / "b-0-m.npy", -5160.0, -1200.0)
+            midfield = write_clip(root / "a-2-m.npy", 1000.0, 1500.0)
 
             self.assertEqual(infer_goal_outcome(scored), "scored")
             self.assertEqual(infer_goal_outcome(scored_fast), "scored")
             self.assertEqual(infer_goal_outcome(conceded), "conceded")
             self.assertIsNone(infer_goal_outcome(midfield))
             self.assertEqual(
-                winning_perspectives([scored, scored_fast, conceded, midfield], root),
+                winning_perspectives([scored, scored_fast, conceded, midfield]),
                 sorted([scored, scored_fast])
             )
 
-    def test_winner_scores_and_unknown_results(self):
-        for scores, winner in (((3, 1), 0), ((1, 3), 1), ((1, 1), None)):
-            metadata = {"game": {
-                "team_0_score": scores[0],
-                "team_1_score": scores[1]
-            }}
 
-            self.assertEqual(winning_team(metadata), winner)
+class ReplayResetTests(unittest.TestCase):
+    def test_reset_recovers_opponent_state_and_skips_pre_goal_frames(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = {"frameskip": 4, "goal_terminal": True}
+            start = layout.team_observation_size(1)
 
-        self.assertIsNone(winning_team({}))
-        self.assertIsNone(winning_team({"game": {
-            "team_0_score": True,
-            "team_1_score": 0
-        }}))
+            for ego in range(2):
+                rows = np.zeros((20, layout.team_replay_row_size(1)), np.float32)
+                rows[:, 0] = np.arange(len(rows)) / 100
+                cars = rows[:, 9:51].reshape(len(rows), 2, 21)
+                cars[..., 0] = [0.2, -0.2]
+                cars[..., 9] = [1, -1]
+                cars[..., 14] = 1
+                rows[:, start + 1] = (ego + 1) / 10
+                path = root / f"{ego}-0-match.npy"
+                np.save(path, rows)
+                path.with_suffix(".json").write_text(json.dumps(metadata))
+
+            paths = replay_paths(root, 1)
+            data = ReplayResetDataset(paths, 1, 100, seed=1, cache=False)
+
+        self.assertEqual(len(data.frames), 8)
+        self.assertLess(data.frames[:, 0].max(), 0.04)
+        expected = torch.tensor([0.1, 0.2]).expand(8, -1)
+        torch.testing.assert_close(data.internal_states[..., 1].sort(-1).values, expected)
+
+        provider = ReplayResetProvider(data, torch.device("cpu"), fraction=1, seed=1)
+        mask = torch.tensor([True, False, True])
+        state = provider(mask)
+        torch.testing.assert_close(state["reset_mask"], mask)
+        self.assertTrue((state["source_indices"] < len(data.frames)).all())
 
 
 class ReplayCacheTests(unittest.TestCase):
