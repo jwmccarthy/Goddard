@@ -32,7 +32,7 @@ class AdvantageTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class PPOTests(unittest.TestCase):
-    def prepare(self, steps: int) -> None:
+    def prepare(self, steps: int, record_policy: bool = False) -> None:
         torch.manual_seed(47)
         args, _ = parse_arguments("gaifo", [
             "--minibatch-size", "2048", "--update-epochs", "1"
@@ -40,7 +40,7 @@ class PPOTests(unittest.TestCase):
         self.codec = CARLActionCodec(previous_controls=False)
         self.agent = Agent(args, 144, self.codec).cuda()
         self.optimizer = torch.optim.Adam(self.agent.parameters(), lr=3e-4, fused=True)
-        self.rollout = Rollout(steps, 1024, 144, torch.device("cuda"))
+        self.rollout = Rollout(steps, 1024, 144, torch.device("cuda"), record_policy)
         self.ppo = PPO(args, self.agent, self.optimizer, self.rollout)
         obs = self.rollout.observations.normal_(std=0.5)
         obs[..., carl.OBS_EGO_ON_GROUND_INDEX] = torch.rand_like(obs[..., 0]) > 0.3
@@ -57,7 +57,7 @@ class PPOTests(unittest.TestCase):
         self.rollout.returns.copy_(self.rollout.values + self.rollout.advantages)
 
     def test_masked_sampling_matches_carl(self):
-        self.prepare(1)
+        self.prepare(1, record_policy=True)
         obs = self.rollout.observations[0]
         actions, log_probs, values, controls = self.ppo.sample(obs)
         torch.testing.assert_close(actions.int(), controls)
@@ -75,6 +75,20 @@ class PPOTests(unittest.TestCase):
         )
         torch.testing.assert_close(log_probs, expected, atol=0.005, rtol=0)
         torch.testing.assert_close(values, reference, atol=0.005, rtol=0)
+        probabilities = torch.cat([h.softmax(-1) for h in heads], -1)
+        actual = self.ppo.probabilities.float()
+        torch.testing.assert_close(actual, probabilities, atol=0.001, rtol=0)
+        self.assertTrue((actual[~self.codec.mask(obs)] == 0).all())
+
+    def test_only_reward_arenas_reach_ppo(self):
+        self.prepare(4)
+        self.rollout.learner_agents = 512
+        self.rollout.returns[:, 512:] = torch.nan
+        self.rollout.advantages[:, 512:] = torch.nan
+        stats = self.ppo.update(0.01)
+        expected = self.rollout.returns[:, :512].mean()
+        self.assertAlmostEqual(stats["critic/return_mean"], expected.item(), places=5)
+        self.assertEqual(self.optimizer.state_dict()["state"][0]["step"], 1)
 
     def test_clipped_update_matches_autograd(self):
         self.prepare(2)

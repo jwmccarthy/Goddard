@@ -121,6 +121,39 @@ def add_gaifo_arguments(parser: argparse.ArgumentParser) -> None:
             )
 
 
+def add_interaction_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.set_defaults(**GAIFO, team_size=2, n_sim=None, replay_dir=None)
+    group = parser.add_argument_group("interaction imitation")
+    group.add_argument(
+        "--base-checkpoint", type=Path,
+        help="Initialize the actor, critic and PPO Adam state."
+    )
+    group.add_argument(
+        "--features", choices=("paired", "first", "shuffled", "levels", "raw"),
+        default="paired"
+    )
+    group.add_argument(
+        "--encoder-only", action=argparse.BooleanOptionalAction, default=False,
+        help="Fit and evaluate the predictor while keeping the policy frozen."
+    )
+    group.add_argument(
+        "--require-predictability", action=argparse.BooleanOptionalAction, default=True,
+        help="Start paired/levels PPO only after held-out pairs beat zero and shuffled draws."
+    )
+    add_options(parser, "interaction training", {
+        "projection_seed":                 1,
+        "projection_width":                32,
+        "encoder_learning_rate":           3e-4,
+        "encoder_batch_size":              8192,
+        "discriminator_batch_size":        16_384,
+        "discriminator_holdout_fraction":  0.1,
+        "discriminator_holdout_samples":   8192,
+        "discriminator_learning_rate":     2e-4,
+        "discriminator_learning_rate_end": 1e-4,
+        "discriminator_ratio_cap":         75.0
+    })
+
+
 def check_resume(
     parser:    argparse.ArgumentParser,
     algorithm: str,
@@ -145,6 +178,12 @@ def check_resume(
         if args.discriminator_holdout_fraction:
             fixed.append("replay_dir")
 
+    if algorithm == "interaction":
+        fixed.extend((
+            "features", "projection_width", "projection_seed", "frameskip",
+            "replay_dir", "discriminator_holdout_fraction", "n_sim"
+        ))
+
     for name in fixed:
         if getattr(args, name) != previous[name]:
             parser.error(f"{name.replace('_', '-')} differs on resume")
@@ -154,14 +193,15 @@ def parse_arguments(
     algorithm: str,
     argv:      list[str] | None = None
 ) -> tuple[argparse.Namespace, dict[str, Any] | None]:
-    description = (
-        "Train the 250B GAIFO duels policy with replays/duels/parsed."
-        if algorithm == "gaifo" else "Train PPO with Goddard rewards."
-    )
+    description = {
+        "gaifo":       "Train the 250B GAIFO duels policy with replays/duels/parsed.",
+        "interaction": "Learn interactions from observation in 2v2 or 1v1.",
+        "ppo":         "Train PPO with Goddard rewards."
+    }[algorithm]
     parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
 
     add_options(parser, "environment", ENVIRONMENT)
-    sizes = (1,) if algorithm == "gaifo" else TEAM_SIZES
+    sizes = {"gaifo": (1,), "interaction": (1, 2), "ppo": TEAM_SIZES}[algorithm]
     parser.add_argument("--team-size", type=int, choices=sizes, default=1)
     parser.add_argument("--replay-dir", type=Path, default=Path("replays/duels/parsed"))
 
@@ -185,11 +225,16 @@ def parse_arguments(
 
     if algorithm == "gaifo":
         add_gaifo_arguments(parser)
+    elif algorithm == "interaction":
+        add_interaction_arguments(parser)
 
     args = parser.parse_args(argv)
     payload = None
 
     if args.resume:
+        if getattr(args, "base_checkpoint", None):
+            parser.error("choose --resume or --base-checkpoint")
+
         payload = read_checkpoint(args.resume)
 
         if payload["algorithm"] != algorithm:
@@ -201,13 +246,28 @@ def parse_arguments(
         parser.set_defaults(**defaults)
         args = parser.parse_args(argv)
         check_resume(parser, algorithm, args, previous)
+    elif getattr(args, "base_checkpoint", None):
+        payload = read_checkpoint(args.base_checkpoint)
+        previous = payload["config"]
+        fields = (
+            "team_size", "policy_hidden_size", "policy_layers",
+            "critic_hidden_size", "critic_layers"
+        )
+        parser.set_defaults(**{k: previous[k] for k in fields})
+        args = parser.parse_args(argv)
+
+        if any(getattr(args, k) != previous[k] for k in fields):
+            parser.error("team and network sizes must match the base checkpoint")
+
+    if algorithm == "interaction":
+        validate_interaction(parser, args)
 
     batch_size = args.rollout * args.n_sim * args.team_size * 2
 
     if args.save_every_updates is not None:
         args.save_every_steps = args.save_every_updates * batch_size
     elif args.save_every_steps is None:
-        args.save_every_steps = 100 * batch_size if algorithm == "gaifo" else 100_000_000
+        args.save_every_steps = 100_000_000 if algorithm == "ppo" else 100 * batch_size
 
     del args.save_every_updates
 
@@ -215,19 +275,55 @@ def parse_arguments(
         parser.error("replay reset fraction must be in [0, 1]")
 
     for name, value in vars(args).items():
-        if type(value) is int and name != "seed" and value < 1:
+        if type(value) is int and name not in ("seed", "projection_seed") and value < 1:
             parser.error(f"{name.replace('_', '-')} must be positive")
 
-    if algorithm == "gaifo":
-        validate_gaifo(parser, args)
+    if algorithm != "ppo":
+        validate_imitation(parser, args)
 
     return args, payload
 
 
-def validate_gaifo(
+def validate_interaction(
     parser: argparse.ArgumentParser,
     args:   argparse.Namespace
 ) -> None:
+    if args.replay_dir is None:
+        mode = "duos" if args.team_size == 2 else "duels"
+        args.replay_dir = Path("replays") / mode / "parsed"
+
+    if args.n_sim is None:
+        args.n_sim = 8192 // args.team_size
+
+    if args.frameskip != 4 or args.rollout < 25:
+        parser.error("interactions need frameskip 4 and at least 25 decisions")
+
+    if args.n_sim < 6 or args.team_size not in (1, 2):
+        parser.error("interactions need at least six 1v1 or 2v2 arenas")
+
+    if args.encoder_batch_size < 2 * args.team_size:
+        parser.error("encoder batch must fit every player in one match")
+
+    if args.encoder_only and args.features == "raw":
+        parser.error("the raw control has no encoder")
+
+    if not 0 < args.encoder_learning_rate < math.inf:
+        parser.error("encoder learning rate must be positive")
+
+
+def validate_imitation(
+    parser: argparse.ArgumentParser,
+    args:   argparse.Namespace
+) -> None:
+    if not 0 <= args.discriminator_holdout_fraction < 1:
+        parser.error("discriminator holdout fraction must be in [0, 1)")
+
+    if not 0 < args.discriminator_ratio_cap < math.inf:
+        parser.error("discriminator ratio cap must be positive and finite")
+
+    if not hasattr(args, "discriminator_window_length"):
+        return
+
     if args.team_size != 1:
         parser.error("GAIfO requires 1v1 replays")
 
@@ -236,9 +332,3 @@ def validate_gaifo(
 
     if args.discriminator_update_microbatch_size % 2:
         parser.error("discriminator update microbatches must be even")
-
-    if not 0 <= args.discriminator_holdout_fraction < 1:
-        parser.error("discriminator holdout fraction must be in [0, 1)")
-
-    if not 0 < args.discriminator_ratio_cap < math.inf:
-        parser.error("discriminator ratio cap must be positive and finite")

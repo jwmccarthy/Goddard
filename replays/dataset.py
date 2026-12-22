@@ -86,7 +86,8 @@ def replay_pairs(
     path:          Path,
     stride:        int,
     limit:         int | None,
-    window_length: int
+    window_length: int,
+    team_size:     int = 1
 ) -> tuple[np.ndarray, np.ndarray] | None:
     rows = np.load(path, mmap_mode="r", allow_pickle=False)
 
@@ -102,7 +103,8 @@ def replay_pairs(
     if count <= span:
         return None
 
-    scene_size = layout.team_scene_size(1)
+    n_cars = layout.team_car_count(team_size)
+    scene_size = layout.team_scene_size(team_size)
     scene = np.array(rows[:count, :scene_size], dtype=np.float32)
 
     demoed = (scene[:, layout.BALL_SIZE + 17::layout.CAR_SIZE] > 0.5).any(-1)
@@ -113,21 +115,21 @@ def replay_pairs(
     if affected.any():
         # Existing replay files may flag frozen demo physics as bad motion.
         checked = motion_discontinuities(
-            rows[:count, :-1], 2, layout.PARSED_FRAMESKIP
+            rows[:count, :-1], n_cars, layout.PARSED_FRAMESKIP
         )
 
         discontinuity &= ~affected | checked
 
     bad = ~np.isfinite(scene).all(-1) | (rows[:count, -2] > 0.5)
     bad |= discontinuity
-    bad |= stationary_kickoff_frames(scene, 2)
+    bad |= stationary_kickoff_frames(scene, n_cars)
 
     version = meta["reconstruction"]["version"]
 
     if version not in SUPPORTED_VERSIONS:
         raise ValueError(f"unsupported replay reconstruction: {path}")
 
-    quality = load_confidence(path, len(rows), 2, version)
+    quality = load_confidence(path, len(rows), n_cars, version)
     bad |= quality["unsafe"][:count].any(1)
 
     if meta["goal_terminal"] and count == len(rows):
@@ -169,12 +171,14 @@ class ExpertDataset:
         window_length: int,
         seed:          int,
         cache:         bool,
-        frame_limit:   int | None = None
+        frame_limit:   int | None = None,
+        team_size:     int = 1
     ) -> None:
         if frameskip < 1 or frameskip % layout.PARSED_FRAMESKIP:
             raise ValueError("discriminator spacing must match replay cadence")
 
         self.stride = frameskip // layout.PARSED_FRAMESKIP
+        self.team_size = team_size
         self.window_length = window_length
         self.span = self.stride * (window_length - 1)
 
@@ -185,6 +189,7 @@ class ExpertDataset:
             np.random.default_rng(seed).shuffle(paths)
 
         recipe = {
+            "team_size":     team_size,
             "frameskip":     frameskip,
             "frame_limit":   frame_limit,
             "seed":          seed,
@@ -230,7 +235,9 @@ class ExpertDataset:
             if remaining is not None and remaining <= self.span:
                 break
 
-            result = replay_pairs(path, self.stride, remaining, self.window_length)
+            result = replay_pairs(
+                path, self.stride, remaining, self.window_length, self.team_size
+            )
 
             if result is None:
                 continue

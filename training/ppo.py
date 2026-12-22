@@ -337,7 +337,7 @@ def _actor_ppo_loss_grad_kernel(
 @triton.jit
 def _sample_masked_actions_kernel(
     logits_ptr, bias_ptr, mask_flags_ptr, rng_step_ptr,
-    out_u8_ptr, out_i32_ptr, out_lp_ptr,
+    out_u8_ptr, out_i32_ptr, out_lp_ptr, probability_ptr,
     M, seed, BM: tl.constexpr
 ):
     rm = tl.program_id(0) * BM + tl.arange(0, BM)
@@ -355,9 +355,15 @@ def _sample_masked_actions_kernel(
     log_prob = 0.0
 
     for head in tl.static_range(7):
-        logits, lse, _, _ = _action_head(
+        logits, lse, exp, inv = _action_head(
             logits_ptr, bias_ptr, rm * 18, flags, mask, head
         )
+
+        if probability_ptr is not None:
+            for col in tl.static_range(len(logits)):
+                dest = probability_ptr + rm * 18 + HEADS[head] + col
+                tl.store(dest, exp[col] * inv, mask=mask)
+
         action = tl.zeros((BM,), tl.int32)
         selected = logits[0]
         best = selected + noise[HEADS[head]]
@@ -433,8 +439,8 @@ def weights(layers: list[nn.Linear]) -> tuple[list[torch.Tensor], list[torch.Ten
 
 
 def value_statistics(rollout: Rollout) -> dict[str, torch.Tensor]:
-    values = rollout.values.flatten()
-    returns = rollout.returns.flatten()
+    values = rollout.values[:, :rollout.learner_agents]
+    returns = rollout.returns[:, :rollout.learner_agents]
     error = values - returns
     variance = returns.var(unbiased=False)
     explained = 1 - error.var(unbiased=False) / variance.clamp_min(1e-8)
@@ -469,9 +475,9 @@ class PPO:
         self.found_inf = prepare_optimizer(optimizer)
         self.sample_graph = self.update_graph = None
 
-        _, agents, width = rollout.observations.shape
+        steps, agents, width = rollout.observations.shape
         self.columns = _resolve_codec_columns(agent.action_codec, width)
-        self.minibatch_size = m = min(args.minibatch_size, rollout.rewards.numel())
+        self.minibatch_size = m = min(args.minibatch_size, steps * rollout.learner_agents)
         self.chunk_size = m // 2 if m >= 65_536 and m % 2 == 0 else m
         rows = max(agents, self.chunk_size)
 
@@ -479,6 +485,11 @@ class PPO:
         self.rng_step = torch.zeros((), dtype=torch.int32, device=device)
         self.obs = torch.empty((agents, width), device=device)
         self.actions = torch.empty((agents, 7), dtype=torch.uint8, device=device)
+        self.probabilities = None
+
+        if rollout.probabilities is not None:
+            self.probabilities = torch.empty_like(rollout.probabilities[0])
+
         self.controls = torch.empty((agents, 7), dtype=torch.int32, device=device)
         self.log_probs = torch.empty(agents, device=device)
         self.values = torch.empty((agents, 1), device=device)
@@ -528,7 +539,7 @@ class PPO:
         self.rng_step.add_(1)
         _sample_masked_actions_kernel[(triton.cdiv(n, 128),)](
             self.logits, ab[-1].float(), self.flags, self.rng_step,
-            self.actions, self.controls, self.log_probs,
+            self.actions, self.controls, self.log_probs, self.probabilities,
             n, self.seed, BM=128, num_warps=4
         )
 
@@ -657,10 +668,15 @@ class PPO:
         self.found_inf.zero_()
         self.total.zero_()
         updates = 0
-        count = self.rollout.rewards.numel()
+        steps, agents = self.rollout.rewards.shape
+        learners = self.rollout.learner_agents
+        count = steps * learners
 
         for _ in range(self.args.update_epochs):
             order = torch.randperm(count, device=self.device)
+
+            if learners != agents:
+                order += (order // learners) * (agents - learners)
 
             for batch in order.split(self.minibatch_size):
                 updates += 1

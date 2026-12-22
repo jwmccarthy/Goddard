@@ -23,9 +23,11 @@ class Rollout:
         steps:            int,
         agents:           int,
         observation_size: int,
-        device:           torch.device
+        device:           torch.device,
+        record_policy:    bool = False
     ) -> None:
         shape = (steps, agents)
+        self.learner_agents = agents
         cap = min(steps * agents, 65_536)
         self.observations = torch.empty((*shape, observation_size), device=device)
         self.actions = torch.empty((*shape, 7), dtype=torch.uint8, device=device)
@@ -37,12 +39,19 @@ class Rollout:
         self.timeout_values = torch.empty(shape, device=device)
         self.advantages = torch.empty(shape, device=device)
         self.returns = torch.empty(shape, device=device)
+        self.probabilities = None
+        self.action_masks = None
+
+        if record_policy:
+            self.probabilities = torch.empty((*shape, 18), dtype=torch.float16, device=device)
+            self.action_masks = torch.empty(shape, dtype=torch.uint8, device=device)
 
         self.done_obs = torch.empty((cap, observation_size), device=device)
         self.done_flat_idx = torch.empty(cap, dtype=torch.int32, device=device)
         self.done_is_trunc = torch.empty(cap, dtype=torch.bool, device=device)
         self.done_slot = torch.empty(shape, dtype=torch.int32, device=device)
         self.done_count = torch.zeros(1, dtype=torch.int32, device=device)
+        self.done_size = 0
 
     def record_done(
         self,
@@ -63,7 +72,7 @@ class Rollout:
         )
 
     def evaluate_timeouts(self, ppo: PPO) -> None:
-        count = int(self.done_count.item())
+        self.done_size = count = int(self.done_count.item())
         self.timeout_values.zero_()
 
         if count > len(self.done_obs):
@@ -99,6 +108,10 @@ class Rollout:
             self.actions[step].copy_(actions)
             self.log_probs[step].copy_(log_probs)
             self.values[step].copy_(values)
+
+            if self.probabilities is not None:
+                self.probabilities[step].copy_(ppo.probabilities)
+                self.action_masks[step].copy_(ppo.flags[:len(actions)])
 
             next_obs, reward, terminated, truncated, info = env.step(controls)
             self.record_done(step, plain_tensor(info["final_obs"]), terminated, truncated)

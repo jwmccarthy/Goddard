@@ -12,12 +12,13 @@ from carl.gymnasium import CARLTorchVectorEnv
 from torch import nn
 from torch.utils.tensorboard import SummaryWriter
 
-from replays.dataset import replay_paths
+from replays.dataset import replay_paths, split_expert_matches
 from rewards import GoddardReward
 from training.arguments import parse_arguments
 from training.checkpoints import restore, save_checkpoint
 from training.discriminator import Discriminator
 from training.gaifo import SCENE_SIZE, Imitation
+from training.interaction import Interaction
 from training.kernels import require_finite
 from training.logging import configure_logging, progress_bar, run_directory
 from training.models import Agent
@@ -120,36 +121,52 @@ class TrainingRun:
         self.args = args
         self.env = env
         self.algorithm = algorithm
-        self.step = payload["step"] if payload else 0
+        self.step = payload["step"] if args.resume else 0
         gaifo = algorithm == "gaifo"
+        interaction = algorithm == "interaction"
         width = env.single_observation_space.shape[0]
         self.agent = Agent(args, width, env.action_codec).to(env.device)
         self.optimizer = torch.optim.Adam(
             self.agent.parameters(),
             lr=args.learning_rate, eps=args.adam_epsilon, fused=True
         )
-        self.rollout = Rollout(args.rollout, env.n_envs, width, env.device)
+        self.rollout = Rollout(
+            args.rollout, env.n_envs, width, env.device,
+            record_policy=interaction and args.features != "raw"
+        )
         self.batch_size = self.rollout.rewards.numel()
         discriminator = None
 
         if gaifo:
             discriminator = Discriminator(args.discriminator_window_length).to(env.device)
-        else:
+        elif algorithm == "ppo":
             env.register_reward(GoddardReward(args.n_sim, env.n_cars, env.device))
 
         if args.startup_preflight:
             gpu_preflight(args, self.agent, self.rollout, discriminator)
 
-        paths = []
+        paths, holdout = [], []
 
-        if gaifo or args.replay_reset_fraction:
+        if gaifo or args.replay_reset_fraction or (interaction and not args.encoder_only):
             paths = replay_paths(args.replay_dir, args.team_size)
+
+        if interaction:
+            paths, holdout = split_expert_matches(paths, args.discriminator_holdout_fraction)
 
         self.resets = replay_resets(args, env, paths)
         self.reset_rng = self.resets.generator if self.resets else None
 
-        if payload:
+        if args.resume:
             restore(payload, self.agent, self.optimizer, self.reset_rng)
+        elif payload:
+            self.agent.load_state_dict(payload["agent"])
+            self.optimizer.load_state_dict(payload["optimizer"])
+            payload = None
+
+        self.imitation = None
+
+        if interaction:
+            self.imitation = Interaction(args, self.rollout, paths, holdout, payload)
 
         self.ppo = PPO(args, self.agent, self.optimizer, self.rollout)
         self.gae = (
@@ -158,7 +175,6 @@ class TrainingRun:
         self.discount = torch.empty((), device=env.device)
         self.scale = args.frameskip / 4 if gaifo else 1
         self.observation = plain_tensor(env.reset())
-        self.imitation = None
 
         if discriminator is not None:
             self.imitation = Imitation(args, self.rollout, paths, discriminator, payload)
@@ -182,12 +198,14 @@ class TrainingRun:
         if self.imitation:
             metrics.update(self.imitation.update(self.observation, fraction, checkpoint))
 
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            next_value = self.agent.get_value(self.observation)
+        if self.algorithm != "interaction" or self.imitation.policy_enabled:
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                next_value = self.agent.get_value(self.observation)
 
-        self.gae(self.rollout, next_value, self.discount, args.gae_lambda ** self.scale)
-        metrics.update(self.ppo.update(entropy))
-        metrics["train/reward"] = self.rollout.rewards.mean().item() / args.frameskip
+            self.gae(self.rollout, next_value, self.discount, args.gae_lambda ** self.scale)
+            metrics.update(self.ppo.update(entropy))
+            rewards = self.rollout.rewards[:, :self.rollout.learner_agents]
+            metrics["train/reward"] = rewards.mean().item() / args.frameskip
 
         if self.resets:
             metrics.update(self.resets.finish_rollout())
@@ -227,6 +245,10 @@ class TrainingRun:
                 rate = self.batch_size / (time.perf_counter() - started)
                 metrics["train/ticks_per_second"] = rate * args.frameskip
 
+                if self.algorithm == "interaction":
+                    active = self.rollout.learner_agents if self.imitation.policy_enabled else 0
+                    metrics["train/ppo_steps_per_second"] = rate * active / self.env.n_envs
+
                 for name, value in metrics.items():
                     writer.add_scalar(name, value, self.step * args.frameskip)
 
@@ -252,5 +274,5 @@ def train(algorithm: str) -> None:
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
 
-    with closing(build_env(args, algorithm == "gaifo")) as env:
+    with closing(build_env(args, algorithm != "ppo")) as env:
         TrainingRun(args, algorithm, env, payload).run()
